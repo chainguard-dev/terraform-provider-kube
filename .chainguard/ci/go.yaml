@@ -1,0 +1,94 @@
+# Copyright 2026 Chainguard, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+# Build, lint, unit tests and the acceptance tests.
+version: 1
+
+environment:
+  packages:
+    - go-1.27~1.27
+    - bash
+    - git
+  vars:
+    GOTOOLCHAIN: local
+    GOTMPDIR: /var/tmp
+
+checks:
+  build:
+    description: Builds the provider.
+    trigger: [presubmit, postsubmit]
+    timeout: 10m
+    network:
+      egress: &goproxy
+        - proxy.golang.org
+        - sum.golang.org
+        - storage.googleapis.com
+    cmd: [go, build, -v, .]
+
+  lint:
+    description: >-
+      golangci-lint over the module, then go generate (terraform fmt on the
+      examples and tfplugindocs), failing if it leaves the tree dirty.
+    environment:
+      packages:
+        - go-1.27~1.27
+        - bash
+        - git
+        - golangci-lint~2.15
+        - terraform-1.17~1.17
+      vars:
+        GOTOOLCHAIN: local
+        GOTMPDIR: /var/tmp
+        CHECKPOINT_DISABLE: "1"
+    trigger: [presubmit, postsubmit]
+    resources: medium
+    timeout: 15m
+    network:
+      egress: *goproxy
+    steps:
+      - name: golangci-lint
+        cmd: golangci-lint run
+      - name: generate
+        script: |
+          go generate ./...
+          git diff --compact-summary --exit-code
+
+  test:
+    description: >-
+      Runs the unit tests and the acceptance tests: with TF_ACC=1 the
+      terraform CLI applies kube_manifest resources against a real
+      kube-apiserver and etcd that envtest starts from the binaries on PATH,
+      covering server-side apply, drift, replacement, import, readiness and
+      deletion waits, and CRDs. The GKE and EKS lookups run against local
+      fakes.
+    environment:
+      packages:
+        - go-1.27~1.27
+        - bash
+        - git
+        - terraform-1.17~1.17                # terraform-plugin-testing drives the terraform CLI
+        - kube-apiserver-1.37-default~1.37   # envtest's API server
+        - etcd-3.6~3.6                       # envtest's storage
+      vars:
+        GOTOOLCHAIN: local
+        GOTMPDIR: /var/tmp
+        CHECKPOINT_DISABLE: "1"
+        TF_ACC: "1"
+    trigger: [presubmit, postsubmit]
+    resources: medium
+    timeout: 20m
+    network:
+      egress: *goproxy
+    # The environment supplies the tools; missing tools must not skip.
+    steps:
+      - name: preflight
+        script: |
+          for bin in terraform kube-apiserver etcd; do
+            command -v "$bin" || exit 1
+          done
+          terraform version
+          kube-apiserver --version
+      - name: test
+        # The test binary runs without GOTMPDIR, so t.TempDir and os.TempDir
+        # are both /tmp.
+        cmd: [go, test, -exec, env -u GOTMPDIR, -v, -timeout, 15m, ./...]

@@ -1,0 +1,8 @@
+# The provider binary from `go build`.
+terraform-provider-kube
+dist/
+*.test
+.terraform/
+*.tfstate
+*.tfstate.*
+.terraform.lock.hcl

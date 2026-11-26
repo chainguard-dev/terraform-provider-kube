@@ -1,0 +1,652 @@
+/*
+Copyright 2026 Chainguard, Inc.
+SPDX-License-Identifier: Apache-2.0
+*/
+
+package kube
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
+	"github.com/hashicorp/terraform-plugin-log/tflog"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	k8sschema "k8s.io/apimachinery/pkg/runtime/schema"
+	k8stypes "k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/dynamic"
+)
+
+const (
+	fieldManager   = "terraform-kube"
+	defaultTimeout = "10m"
+)
+
+var (
+	_ resource.Resource                = (*manifestResource)(nil)
+	_ resource.ResourceWithConfigure   = (*manifestResource)(nil)
+	_ resource.ResourceWithModifyPlan  = (*manifestResource)(nil)
+	_ resource.ResourceWithImportState = (*manifestResource)(nil)
+)
+
+func newManifestResource() resource.Resource {
+	return &manifestResource{}
+}
+
+type manifestResource struct {
+	clusters *clusterSet
+}
+
+type manifestModel struct {
+	ID               types.String  `tfsdk:"id"`
+	Cluster          types.String  `tfsdk:"cluster"`
+	Manifest         types.Dynamic `tfsdk:"manifest"`
+	WaitForReady     types.Bool    `tfsdk:"wait_for_ready"`
+	ForceConflicts   types.Bool    `tfsdk:"force_conflicts"`
+	Timeout          types.String  `tfsdk:"timeout"`
+	DefaultNamespace types.String  `tfsdk:"default_namespace"`
+}
+
+func (r *manifestResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
+	resp.TypeName = req.ProviderTypeName + "_manifest"
+}
+
+func (r *manifestResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
+	resp.Schema = schema.Schema{
+		Description: "One Kubernetes object, written with server-side apply to the named cluster.",
+		Attributes: map[string]schema.Attribute{
+			"id": schema.StringAttribute{
+				Description:   "cluster/apiVersion/kind/namespace/name of the object.",
+				Computed:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+			},
+			"cluster": schema.StringAttribute{
+				Description:   "Key of the provider's clusters map to apply the object to.",
+				Required:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
+			},
+			"manifest": schema.DynamicAttribute{
+				Description: "The object, as an HCL object. Null attributes are left out.",
+				Required:    true,
+			},
+			"wait_for_ready": schema.BoolAttribute{
+				Description: "Wait after each apply until the object reports ready (kstatus Current). Defaults to false.",
+				Optional:    true,
+				Computed:    true,
+				Default:     booldefault.StaticBool(false),
+			},
+			"force_conflicts": schema.BoolAttribute{
+				Description: "Take over fields another field manager owns with a different value. When false, such a conflict fails the plan and the apply instead. Defaults to true.",
+				Optional:    true,
+				Computed:    true,
+				Default:     booldefault.StaticBool(true),
+			},
+			"default_namespace": schema.StringAttribute{
+				Description: "Namespace for a namespaced object whose manifest sets none, as kubectl's --namespace does, such as a Helm release's namespace for charts that don't template it. Ignored for cluster-scoped objects. When unset, such objects go to \"default\".",
+				Optional:    true,
+			},
+			"timeout": schema.StringAttribute{
+				Description: "How long to wait for readiness and for deletion to finish, as a Go duration. Defaults to \"10m\".",
+				Optional:    true,
+				Computed:    true,
+				Default:     stringdefault.StaticString(defaultTimeout),
+				Validators:  []validator.String{durationValidator{}},
+			},
+		},
+	}
+}
+
+func (r *manifestResource) Configure(_ context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
+	if req.ProviderData == nil {
+		return
+	}
+	set, ok := req.ProviderData.(*clusterSet)
+	if !ok {
+		resp.Diagnostics.AddError("Unexpected provider data", fmt.Sprintf("got %T", req.ProviderData))
+		return
+	}
+	r.clusters = set
+}
+
+// ModifyPlan replaces the object when its identity changes: server-side apply
+// would otherwise create the new object and leave the old one behind. It then
+// dry-runs any object the plan creates or changes, so the API server's
+// validation and admission show up in the plan instead of at apply.
+func (r *manifestResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() {
+		return
+	}
+	var plan manifestModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	if !req.State.Raw.IsNull() {
+		var state manifestModel
+		resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		if state.Manifest.Equal(plan.Manifest) && state.DefaultNamespace.Equal(plan.DefaultNamespace) {
+			return
+		}
+		// A move to another cluster is a replace already, through cluster's
+		// own plan modifier, and that cluster may not exist yet.
+		if plan.Cluster.Equal(state.Cluster) {
+			// Compared before anything else in the manifest has to be known: a
+			// data value created in the same apply must not hide a rename. An
+			// identity only known after apply may change, so it replaces too.
+			planned, plannedKnown := identityOf(&plan)
+			current, currentKnown := identityOf(&state)
+			same := plannedKnown && currentKnown
+			if same {
+				var err error
+				if same, err = r.sameObject(ctx, plan.Cluster.ValueString(), planned, current); err != nil {
+					resp.Diagnostics.AddAttributeError(path.Root("manifest"), "Resolving object identity", err.Error())
+					return
+				}
+			}
+			if !same {
+				// Terraform replaces only for paths whose value changed, and
+				// either attribute can move the object.
+				resp.RequiresReplace = append(resp.RequiresReplace, path.Root("manifest"), path.Root("default_namespace"))
+			}
+		}
+	}
+
+	planned, err := toObject(plan.Manifest)
+	if errors.Is(err, errUnknown) {
+		return
+	}
+	if err != nil {
+		resp.Diagnostics.AddAttributeError(path.Root("manifest"), "Invalid manifest", err.Error())
+		return
+	}
+
+	// An unknown value would otherwise dry-run with its zero value: another
+	// namespace's object, or no forcing.
+	if id, _ := identityOf(&plan); plan.Cluster.IsUnknown() || plan.ForceConflicts.IsUnknown() || id.namespaceUnknown {
+		return
+	}
+	if err := r.dryRun(ctx, &plan, planned); err != nil {
+		resp.Diagnostics.AddAttributeError(path.Root("manifest"), "Dry run rejected the manifest", err.Error())
+	}
+}
+
+// dryRun applies obj with a server-side dry run. Objects it can't check yet
+// are skipped: those on a cluster that doesn't exist yet, as on the first
+// apply of a new environment, and those whose kind or namespace the same
+// apply creates first. Any other connection error, such as missing
+// credentials, fails the plan as the apply would.
+func (r *manifestResource) dryRun(ctx context.Context, plan *manifestModel, obj map[string]any) error {
+	if r.clusters == nil {
+		return nil
+	}
+	if _, err := r.clusters.client(ctx, plan.Cluster.ValueString()); errors.Is(err, errClusterNotReady) {
+		tflog.Debug(ctx, "Skipping dry run: cluster doesn't exist yet", map[string]any{"error": err.Error()})
+		return nil
+	} else if err != nil {
+		return err
+	}
+	ri, u, err := r.resourceFor(ctx, plan, obj)
+	if meta.IsNoMatchError(err) {
+		tflog.Debug(ctx, "Skipping dry run: kind not served yet", map[string]any{"error": err.Error()})
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	_, err = serverSideApply(ctx, ri, u, plan.ForceConflicts.ValueBool(), true)
+	if apierrors.IsNotFound(err) {
+		// Server-side apply creates missing objects, so this is the namespace.
+		tflog.Debug(ctx, "Skipping dry run: namespace not created yet", map[string]any{"error": err.Error()})
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("server-side apply of %s: %w", identity(u), err)
+	}
+	return nil
+}
+
+func (r *manifestResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
+	var plan manifestModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if err := r.mustNotExist(ctx, &plan); err != nil {
+		resp.Diagnostics.AddError("Creating object", err.Error())
+		return
+	}
+	if err := r.apply(ctx, &plan); err != nil {
+		resp.Diagnostics.AddError("Applying manifest", err.Error())
+		return
+	}
+	// The object exists from here on: state is saved before the wait, so an
+	// object that never gets ready stays tracked, tainted, and is replaced or
+	// destroyed by a later run instead of left behind.
+	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+	if err := r.waitForReady(ctx, &plan); err != nil {
+		resp.Diagnostics.AddError("Waiting for readiness", err.Error())
+	}
+}
+
+func (r *manifestResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	var plan, state manifestModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	// ModifyPlan replaces on any identity change, so this only guards against
+	// applying a different object in place and leaving the old one behind.
+	planned, _ := identityOf(&plan)
+	current, _ := identityOf(&state)
+	same, err := r.sameObject(ctx, plan.Cluster.ValueString(), planned, current)
+	if err != nil {
+		resp.Diagnostics.AddError("Resolving object identity", err.Error())
+		return
+	}
+	if !same {
+		resp.Diagnostics.AddError("Identity changed in place",
+			fmt.Sprintf("The object changed from %s to %s without being replaced. Run terraform apply again to replace it.", current, planned))
+		return
+	}
+	if err := r.apply(ctx, &plan); err != nil {
+		resp.Diagnostics.AddError("Applying manifest", err.Error())
+		return
+	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+	if err := r.waitForReady(ctx, &plan); err != nil {
+		resp.Diagnostics.AddError("Waiting for readiness", err.Error())
+	}
+}
+
+func (r *manifestResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
+	var state manifestModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	obj, err := toObject(state.Manifest)
+	if err != nil {
+		resp.Diagnostics.AddError("Reading stored manifest", err.Error())
+		return
+	}
+	ri, u, err := r.resourceFor(ctx, &state, obj)
+	if err != nil {
+		resp.Diagnostics.AddError("Resolving object", err.Error())
+		return
+	}
+	live, err := ri.Get(ctx, u.GetName(), metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		resp.State.RemoveResource(ctx)
+		return
+	}
+	if err != nil {
+		resp.Diagnostics.AddError("Reading object", err.Error())
+		return
+	}
+
+	projected, err := project(ctx, state.Manifest, live.Object, nil)
+	if err != nil {
+		resp.Diagnostics.AddError("Comparing live object", err.Error())
+		return
+	}
+	// A difference may only be the server's spelling of the manifest's
+	// values, such as "1Gi" for "1024Mi". Compare with what applying would
+	// produce, which only the server knows. A failed dry run leaves the
+	// difference reported as drift.
+	if !projected.Equal(state.Manifest) {
+		applied, err := serverSideApply(ctx, ri, u, true, true)
+		if err != nil {
+			tflog.Debug(ctx, "Reporting drift without a dry run", map[string]any{"error": err.Error()})
+		} else {
+			var appliedObj any = applied.Object
+			if projected, err = project(ctx, state.Manifest, live.Object, &appliedObj); err != nil {
+				resp.Diagnostics.AddError("Comparing live object", err.Error())
+				return
+			}
+		}
+	}
+	manifest, ok := projected.(types.Dynamic)
+	if !ok {
+		resp.Diagnostics.AddError("Comparing live object", fmt.Sprintf("projected manifest is a %T, want a dynamic value", projected))
+		return
+	}
+	state.Manifest = manifest
+	// The ID names the object as resolved on the cluster, so an import ID
+	// that left the namespace to its default matches what apply reports.
+	state.ID = types.StringValue(state.Cluster.ValueString() + "/" + identity(u))
+	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+}
+
+func (r *manifestResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
+	var state manifestModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	timeout, err := time.ParseDuration(state.Timeout.ValueString())
+	if err != nil {
+		resp.Diagnostics.AddError("Invalid timeout", err.Error())
+		return
+	}
+
+	obj, err := toObject(state.Manifest)
+	if err != nil {
+		resp.Diagnostics.AddError("Reading stored manifest", err.Error())
+		return
+	}
+	ri, u, err := r.resourceFor(ctx, &state, obj)
+	if err != nil {
+		resp.Diagnostics.AddError("Resolving object", err.Error())
+		return
+	}
+	policy := metav1.DeletePropagationBackground
+	if err := ri.Delete(ctx, u.GetName(), metav1.DeleteOptions{PropagationPolicy: &policy}); err != nil && !apierrors.IsNotFound(err) {
+		resp.Diagnostics.AddError("Deleting object", err.Error())
+		return
+	}
+	if err := waitGone(ctx, ri, u.GetName(), timeout); err != nil {
+		resp.Diagnostics.AddError("Waiting for deletion", err.Error())
+	}
+}
+
+// ImportState takes an ID in the form of the id attribute and stores the
+// object's identity. Read then checks the object exists, and the next plan
+// shows the manifest's fields as an update, because applying adds them to the
+// resource's field manager.
+func (r *manifestResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	cluster, obj, err := parseID(req.ID)
+	if err != nil {
+		resp.Diagnostics.AddError("Invalid import ID", err.Error())
+		return
+	}
+	manifest, err := fromAny(obj)
+	if err != nil {
+		resp.Diagnostics.AddError("Invalid import ID", err.Error())
+		return
+	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, &manifestModel{
+		ID:               types.StringValue(req.ID),
+		Cluster:          types.StringValue(cluster),
+		Manifest:         types.DynamicValue(manifest),
+		WaitForReady:     types.BoolValue(false),
+		ForceConflicts:   types.BoolValue(true),
+		Timeout:          types.StringValue(defaultTimeout),
+		DefaultNamespace: types.StringNull(),
+	})...)
+}
+
+// parseID splits cluster/apiVersion/kind/namespace/name, where apiVersion may
+// hold a group, into the cluster and the object's identity.
+func parseID(id string) (string, map[string]any, error) {
+	parts := strings.Split(id, "/")
+	n := len(parts)
+	if n != 5 && n != 6 {
+		return "", nil, fmt.Errorf("got %q, want cluster/apiVersion/kind/namespace/name with an empty namespace for cluster-scoped objects", id)
+	}
+	cluster, apiVersion := parts[0], strings.Join(parts[1:n-3], "/")
+	kind, namespace, name := parts[n-3], parts[n-2], parts[n-1]
+	if cluster == "" || parts[1] == "" || parts[n-4] == "" || kind == "" || name == "" {
+		return "", nil, fmt.Errorf("got %q, want cluster/apiVersion/kind/namespace/name with only the namespace empty", id)
+	}
+	metadata := map[string]any{"name": name}
+	if namespace != "" {
+		metadata["namespace"] = namespace
+	}
+	return cluster, map[string]any{"apiVersion": apiVersion, "kind": kind, "metadata": metadata}, nil
+}
+
+// apply writes the planned object with server-side apply and fills in the
+// computed ID.
+func (r *manifestResource) apply(ctx context.Context, plan *manifestModel) error {
+	if _, err := time.ParseDuration(plan.Timeout.ValueString()); err != nil {
+		return fmt.Errorf("invalid timeout: %w", err)
+	}
+	obj, err := toObject(plan.Manifest)
+	if err != nil {
+		return err
+	}
+	ri, u, err := r.resourceFor(ctx, plan, obj)
+	if err != nil {
+		return err
+	}
+	if _, err := serverSideApply(ctx, ri, u, plan.ForceConflicts.ValueBool(), false); err != nil {
+		return fmt.Errorf("server-side apply of %s: %w", identity(u), err)
+	}
+	plan.ID = types.StringValue(plan.Cluster.ValueString() + "/" + identity(u))
+	return nil
+}
+
+// waitForReady waits for the applied object to report ready, when the plan
+// asks for it.
+func (r *manifestResource) waitForReady(ctx context.Context, plan *manifestModel) error {
+	if !plan.WaitForReady.ValueBool() {
+		return nil
+	}
+	timeout, err := time.ParseDuration(plan.Timeout.ValueString())
+	if err != nil {
+		return fmt.Errorf("invalid timeout: %w", err)
+	}
+	obj, err := toObject(plan.Manifest)
+	if err != nil {
+		return err
+	}
+	ri, u, err := r.resourceFor(ctx, plan, obj)
+	if err != nil {
+		return err
+	}
+	if err := waitReady(ctx, ri, u.GetName(), timeout); err != nil {
+		return fmt.Errorf("waiting for %s: %w", identity(u), err)
+	}
+	return nil
+}
+
+// serverSideApply applies u under fieldManager and returns the object as
+// the server left it, or would leave it on a dry run. With force, it takes
+// over fields other managers own with a different value.
+func serverSideApply(ctx context.Context, ri dynamic.ResourceInterface, u *unstructured.Unstructured, force, dryRun bool) (*unstructured.Unstructured, error) {
+	body, err := json.Marshal(u.Object)
+	if err != nil {
+		return nil, err
+	}
+	opts := metav1.PatchOptions{FieldManager: fieldManager, Force: new(force)}
+	if dryRun {
+		opts.DryRun = []string{metav1.DryRunAll}
+	}
+	return ri.Patch(ctx, u.GetName(), k8stypes.ApplyPatchType, body, opts)
+}
+
+// mustNotExist refuses to create an object that is already there: applying
+// would quietly take it over from whoever manages it, and destroying this
+// resource would then delete it from under them.
+func (r *manifestResource) mustNotExist(ctx context.Context, plan *manifestModel) error {
+	obj, err := toObject(plan.Manifest)
+	if err != nil {
+		return err
+	}
+	ri, u, err := r.resourceFor(ctx, plan, obj)
+	if err != nil {
+		return err
+	}
+	_, err = ri.Get(ctx, u.GetName(), metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("checking whether %s exists: %w", identity(u), err)
+	}
+	return fmt.Errorf("%s already exists. Import it to manage it, or, if a for_each key changed, "+
+		"add a moved block so the object isn't destroyed and created again", identity(u))
+}
+
+// resourceFor resolves obj's kind to a client for its resource on m's
+// cluster. A namespaced object without a namespace gets m's default
+// namespace, and a cluster-scoped one loses any namespace it sets, which the
+// API server would ignore.
+func (r *manifestResource) resourceFor(ctx context.Context, m *manifestModel, obj map[string]any) (dynamic.ResourceInterface, *unstructured.Unstructured, error) {
+	u := &unstructured.Unstructured{Object: obj}
+	if u.GetName() == "" {
+		return nil, nil, errors.New("manifest has no metadata.name")
+	}
+	c, mapping, err := r.mapping(ctx, m.Cluster.ValueString(), u.GroupVersionKind())
+	if err != nil {
+		return nil, nil, err
+	}
+	if mapping.Scope.Name() != meta.RESTScopeNameNamespace {
+		u.SetNamespace("")
+		return c.dynamic.Resource(mapping.Resource), u, nil
+	}
+	if u.GetNamespace() == "" {
+		u.SetNamespace(cmp.Or(m.DefaultNamespace.ValueString(), "default"))
+	}
+	return c.dynamic.Resource(mapping.Resource).Namespace(u.GetNamespace()), u, nil
+}
+
+// mapping resolves gvk to its resource on cluster.
+func (r *manifestResource) mapping(ctx context.Context, cluster string, gvk k8sschema.GroupVersionKind) (*clusterClient, *meta.RESTMapping, error) {
+	if r.clusters == nil {
+		return nil, nil, errors.New("provider is not configured")
+	}
+	c, err := r.clusters.client(ctx, cluster)
+	if err != nil {
+		return nil, nil, err
+	}
+	mapping, err := c.mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
+	if meta.IsNoMatchError(err) {
+		// The kind may be a CRD created after discovery was cached.
+		c.mapper.Reset()
+		mapping, err = c.mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("resolving %s: %w", gvk, err)
+	}
+	return c, mapping, nil
+}
+
+// sameObject reports whether a and b name the same object. The API server
+// ignores the namespace of a cluster-scoped object, so when only the
+// namespace differs or isn't known yet, the kind's scope on the cluster
+// decides.
+func (r *manifestResource) sameObject(ctx context.Context, cluster string, a, b objectIdentity) (bool, error) {
+	if a == b && !a.namespaceUnknown {
+		return true, nil
+	}
+	a.namespace, b.namespace = "", ""
+	a.namespaceUnknown, b.namespaceUnknown = false, false
+	if a != b {
+		return false, nil
+	}
+	_, mapping, err := r.mapping(ctx, cluster, k8sschema.FromAPIVersionAndKind(a.apiVersion, a.kind))
+	if err != nil {
+		return false, err
+	}
+	return mapping.Scope.Name() != meta.RESTScopeNameNamespace, nil
+}
+
+func identity(u *unstructured.Unstructured) string {
+	return strings.Join([]string{u.GetAPIVersion(), u.GetKind(), u.GetNamespace(), u.GetName()}, "/")
+}
+
+// objectIdentity names an object: its apiVersion, kind, namespace and name.
+// namespaceUnknown marks a namespace only known after apply, which only
+// matters for a namespaced kind.
+type objectIdentity struct {
+	apiVersion, kind, namespace, name string
+	namespaceUnknown                  bool
+}
+
+func (o objectIdentity) String() string {
+	return strings.Join([]string{o.apiVersion, o.kind, o.namespace, o.name}, "/")
+}
+
+// identityOf returns the identity of m's manifest before it is applied, and
+// false when its apiVersion, kind or name is only known after apply. An empty
+// namespace reads as m's default namespace, the one resourceFor applies a
+// namespaced object to.
+func identityOf(m *manifestModel) (objectIdentity, bool) {
+	var id objectIdentity
+	var known bool
+	if id.apiVersion, known = stringAt(m.Manifest, "apiVersion"); !known {
+		return objectIdentity{}, false
+	}
+	if id.kind, known = stringAt(m.Manifest, "kind"); !known {
+		return objectIdentity{}, false
+	}
+	if id.name, known = stringAt(m.Manifest, "metadata", "name"); !known {
+		return objectIdentity{}, false
+	}
+	id.namespace, known = stringAt(m.Manifest, "metadata", "namespace")
+	switch {
+	case !known, id.namespace == "" && m.DefaultNamespace.IsUnknown():
+		id.namespace, id.namespaceUnknown = "", true
+	case id.namespace == "":
+		id.namespace = cmp.Or(m.DefaultNamespace.ValueString(), "default")
+	}
+	return id, true
+}
+
+// stringAt reads the string at path in v. A missing, null or non-string
+// value reads as "", and known is false when the value or an object on its
+// path is unknown.
+func stringAt(v attr.Value, path ...string) (s string, known bool) {
+	for _, key := range path {
+		v = unwrapDynamic(v)
+		if v == nil || v.IsNull() {
+			return "", true
+		}
+		if v.IsUnknown() {
+			return "", false
+		}
+		switch o := v.(type) {
+		case basetypes.ObjectValue:
+			v = o.Attributes()[key]
+		case basetypes.MapValue:
+			v = o.Elements()[key]
+		default:
+			return "", true
+		}
+	}
+	v = unwrapDynamic(v)
+	if v != nil && v.IsUnknown() {
+		return "", false
+	}
+	str, ok := v.(basetypes.StringValue)
+	if !ok || str.IsNull() {
+		return "", true
+	}
+	return str.ValueString(), true
+}
+
+// unwrapDynamic returns the value a known dynamic value holds.
+func unwrapDynamic(v attr.Value) attr.Value {
+	for {
+		d, ok := v.(basetypes.DynamicValue)
+		if !ok || d.IsNull() || d.IsUnknown() {
+			return v
+		}
+		v = d.UnderlyingValue()
+	}
+}
