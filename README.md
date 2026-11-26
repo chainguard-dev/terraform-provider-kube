@@ -1,2 +1,94 @@
 # terraform-provider-kube
-Terraform provider that applies Kubernetes objects to several clusters from one provider configuration
+
+A small Terraform provider that applies Kubernetes objects to several clusters from one provider configuration. Its address is `registry.terraform.io/chainguard-dev/kube`.
+
+Terraform can't `for_each` over providers, so a module that deploys to every regional cluster would need one provider alias per cluster. This provider takes a map of clusters instead, and each `kube_manifest` names its cluster in a `cluster` argument, so a module deploys everywhere with an ordinary `for_each`.
+
+The generated reference is in [docs/](./docs/): the [provider](./docs/index.md), the [`kube_manifest` resource](./docs/resources/manifest.md) and the [`manifests` function](./docs/functions/manifests.md).
+
+## Usage
+
+```hcl
+terraform {
+  required_providers {
+    kube = {
+      source = "chainguard-dev/kube"
+    }
+  }
+}
+```
+
+## Clusters
+
+```hcl
+provider "kube" {
+  clusters = {
+    us-central1 = { type = "gke", project = "my-project", location = "us-central1", name = "my-gke-cluster" }
+    us-west-2   = { type = "eks", location = "us-west-2", name = "my-eks-cluster" }
+  }
+}
+```
+
+- `gke` clusters are looked up through the GKE API and authenticated with the ambient Google credentials.
+- `eks` clusters are looked up with `DescribeCluster` and authenticated with the IAM token `aws eks get-token` issues, from the ambient AWS credentials.
+
+A cluster is looked up when a resource first uses it, so every value in the map can be known at plan time, even before the cluster exists. Create clusters in a separate configuration that is applied first: values only known after apply are refused.
+
+A cluster key must stay in the map until every resource on it is destroyed. If the cluster is gone already, remove its resources with `terraform state rm`.
+
+## How kube_manifest applies objects
+
+- Creating an object that already exists fails, rather than taking it over from whoever manages it. Import it, or add a `moved` block when only a `for_each` key changed.
+- Every apply is a server-side apply under the field manager `terraform-kube`. Fields the manifest stops setting are removed. Fields other managers own, such as an autoscaler's `spec.replicas`, are left alone and aren't drift.
+- With `force_conflicts` (the default), a field another manager set to a different value is taken over. Turn it off to fail instead.
+- Plans compare only the fields the manifest sets with the live object, and a field is drift only when applying would change it. When they differ, a server-side dry run tells the two apart, so the server's own spelling of a value, such as `1Gi` for `1024Mi`, isn't drift.
+- A change of apiVersion, kind, namespace or name replaces the object, and so does one only known after apply. An empty namespace means `default_namespace`, or `default` when that's unset. Cluster-scoped kinds ignore the namespace, so adding or dropping one doesn't replace them.
+- Plans dry-run every object they create or change, so schema errors, admission rejections and, without `force_conflicts`, conflicts fail the plan. The dry run is skipped for objects it can't check yet: those on a cluster that doesn't exist yet, and those whose kind or namespace the same apply creates. Any other connection error, such as missing credentials, fails the plan.
+- A kind that appears mid-apply, from a CRD created earlier in the same apply, is found by refreshing discovery. Order the two with `depends_on`, and set `wait_for_ready` on the CRD.
+- With `wait_for_ready`, a created object that never gets ready stays in state, tainted, so the next apply replaces it rather than leaving it behind. An update that never gets ready fails that apply only: the next plan reads the object as updated and has nothing to do, so check the rollout itself.
+- Destroy deletes in the background and waits until the object is gone. A deletion that times out names the finalizers still holding the object.
+
+## Helm charts
+
+Render a chart with the HashiCorp Helm provider's `helm_template` data source and apply each object:
+
+```hcl
+resource "kube_manifest" "tetragon" {
+  for_each = provider::kube::manifests(data.helm_template.tetragon.manifest)
+
+  cluster           = "us-central1"
+  default_namespace = data.helm_template.tetragon.namespace
+  manifest          = each.value
+}
+```
+
+Helm puts the release namespace on the request at install time, so rendered documents carry `metadata.namespace` only where the chart templates it. `default_namespace` fills that in for namespaced kinds, as `kubectl --namespace` does, and cluster-scoped kinds ignore it.
+
+`provider::kube::manifests` keys each object `kind/namespace/name`, with an empty namespace when a document sets none. Charts that create Secrets from generated values, or rely on `lookup` or hooks, need more than this.
+
+## Importing objects
+
+`terraform import` and `import` blocks take the form of the `id` attribute, `cluster/apiVersion/kind/namespace/name`, with an empty namespace for cluster-scoped objects. The first plan after an import shows the manifest's fields as an update, because applying adds them to `terraform-kube`.
+
+A field the manifest sets to the value it already has is then shared with the manager that set it, such as `helm`, rather than taken over. If the manifest later drops that field, the field stays for as long as the other manager still claims it.
+
+## Development
+
+```bash
+go build ./... && go vet ./... && go test -race ./... && golangci-lint run ./...
+```
+
+The acceptance tests apply real configurations with the terraform CLI against a kube-apiserver and etcd that envtest starts from the binaries on `PATH`. They run only with `TF_ACC=1`:
+
+```bash
+apk add kube-apiserver-1.37-default etcd-3.6   # from Wolfi
+TF_ACC=1 go test ./...
+```
+
+Run `go generate ./...` after changing a schema, a description or an example under `testdata/examples/`, and commit the regenerated `docs/`.
+
+To try a local build against a real configuration, build into a directory a `dev_overrides` entry for `chainguard-dev/kube` points at, and run `terraform plan` with that CLI configuration:
+
+```bash
+go build -o "$HOME/bin/kube-provider/terraform-provider-kube" .
+```
