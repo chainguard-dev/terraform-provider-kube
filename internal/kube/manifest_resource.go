@@ -169,14 +169,16 @@ func (r *manifestResource) ValidateConfig(ctx context.Context, req resource.Vali
 	case !w.AvailableReplicas.IsNull() && w.AvailableReplicas.ValueInt64() < 1:
 		resp.Diagnostics.AddAttributeError(waitPath.AtName("available_replicas"), "Invalid wait", "available_replicas must be at least 1.")
 	case !w.AvailableReplicas.IsNull():
-		obj, err := toObject(config.Manifest)
-		if err != nil {
-			// An unknown or invalid manifest is reported once it is known.
+		// Only the kind has to be known: an image built in the same apply must
+		// not put the check off until then.
+		apiVersion, versionKnown := stringAt(config.Manifest, "apiVersion")
+		kind, kindKnown := stringAt(config.Manifest, "kind")
+		if !versionKnown || !kindKnown {
 			return
 		}
-		if gvk := (&unstructured.Unstructured{Object: obj}).GroupVersionKind(); gvk.Group != "apps" || gvk.Kind != "Deployment" {
+		if gv, _ := k8sschema.ParseGroupVersion(apiVersion); gv.Group != "apps" || kind != "Deployment" {
 			resp.Diagnostics.AddAttributeError(waitPath.AtName("available_replicas"), "Invalid wait",
-				fmt.Sprintf("available_replicas only applies to Deployments, and this manifest is a %s. Use ready = true instead.", gvk.Kind))
+				fmt.Sprintf("available_replicas only applies to Deployments, and this manifest is a %s. Use ready = true instead.", kind))
 		}
 	}
 }
@@ -300,7 +302,7 @@ func (r *manifestResource) Create(ctx context.Context, req resource.CreateReques
 	// object that never gets ready stays tracked, tainted, and is replaced or
 	// destroyed by a later run instead of left behind.
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
-	if err := r.waitForReady(ctx, &plan); err != nil {
+	if err := r.waitAfterApply(ctx, &plan); err != nil {
 		resp.Diagnostics.AddError("Waiting for readiness", err.Error())
 	}
 }
@@ -331,7 +333,7 @@ func (r *manifestResource) Update(ctx context.Context, req resource.UpdateReques
 		return
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
-	if err := r.waitForReady(ctx, &plan); err != nil {
+	if err := r.waitAfterApply(ctx, &plan); err != nil {
 		resp.Diagnostics.AddError("Waiting for readiness", err.Error())
 	}
 }
@@ -495,8 +497,8 @@ func (r *manifestResource) apply(ctx context.Context, plan *manifestModel) error
 	return nil
 }
 
-// waitForReady waits for what the plan's wait attribute asks for, if anything.
-func (r *manifestResource) waitForReady(ctx context.Context, plan *manifestModel) error {
+// waitAfterApply waits for what the plan's wait attribute asks for, if anything.
+func (r *manifestResource) waitAfterApply(ctx context.Context, plan *manifestModel) error {
 	if plan.Wait.IsNull() {
 		return nil
 	}

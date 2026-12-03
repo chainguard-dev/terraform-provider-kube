@@ -12,9 +12,10 @@ import (
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8sschema "k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -22,12 +23,7 @@ import (
 	"sigs.k8s.io/cli-utils/pkg/kstatus/status"
 )
 
-const (
-	pollInterval = 2 * time.Second
-	// revisionAnnotation is the revision the Deployment controller numbers a
-	// Deployment and each of its ReplicaSets with.
-	revisionAnnotation = "deployment.kubernetes.io/revision"
-)
+const pollInterval = 2 * time.Second
 
 var replicaSetsResource = k8sschema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "replicasets"}
 
@@ -60,12 +56,12 @@ func waitReady(ctx context.Context, ri dynamic.ResourceInterface, name string, t
 	return err
 }
 
-// waitAvailable polls a Deployment until n pods of its current revision are
+// waitAvailable polls a Deployment until n pods of its new revision are
 // available, or as many as it has replicas when that is fewer. A full rollout
 // counts as done, and a rollout kstatus computes Failed, such as one past its
 // progress deadline, fails early.
 func waitAvailable(ctx context.Context, deployments, replicaSets dynamic.ResourceInterface, name string, n int64, timeout time.Duration) error {
-	last := "the controller hasn't observed the change yet"
+	var progress string
 	err := wait.PollUntilContextTimeout(ctx, pollInterval, timeout, true, func(ctx context.Context) (bool, error) {
 		u, err := deployments.Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
@@ -85,9 +81,6 @@ func waitAvailable(ctx context.Context, deployments, replicaSets dynamic.Resourc
 		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(u.Object, &d); err != nil {
 			return false, fmt.Errorf("decoding Deployment: %w", err)
 		}
-		if d.Status.ObservedGeneration < d.Generation {
-			return false, nil
-		}
 		selector, err := metav1.LabelSelectorAsSelector(d.Spec.Selector)
 		if err != nil {
 			return false, fmt.Errorf("parsing selector: %w", err)
@@ -96,40 +89,68 @@ func waitAvailable(ctx context.Context, deployments, replicaSets dynamic.Resourc
 		if err != nil {
 			return false, fmt.Errorf("listing ReplicaSets: %w", err)
 		}
-		available, err := availableOfRevision(&d, list.Items)
-		if err != nil {
-			return false, err
+		owned := make([]appsv1.ReplicaSet, len(list.Items))
+		for i, item := range list.Items {
+			if err := runtime.DefaultUnstructuredConverter.FromUnstructured(item.Object, &owned[i]); err != nil {
+				return false, fmt.Errorf("decoding ReplicaSet: %w", err)
+			}
 		}
-		want := n
-		if d.Spec.Replicas != nil {
-			want = min(n, int64(*d.Spec.Replicas))
-		}
-		last = fmt.Sprintf("%d of %d pods of the new revision available", available, want)
-		return available >= want, nil
+		var done bool
+		done, progress = newRevisionProgress(&d, owned, n)
+		return done, nil
 	})
-	if err != nil {
-		return fmt.Errorf("%w (%s)", err, last)
+	if wait.Interrupted(err) && progress != "" {
+		return fmt.Errorf("%w (%s)", err, progress)
 	}
-	return nil
+	return err
 }
 
-// availableOfRevision returns the available pods of the ReplicaSet that d
-// controls at d's current revision, or 0 before the controller creates it.
-func availableOfRevision(d *appsv1.Deployment, replicaSets []unstructured.Unstructured) (int64, error) {
-	revision := d.Annotations[revisionAnnotation]
-	if revision == "" {
-		return 0, nil
+// newRevisionProgress reports whether n pods of d's new revision are
+// available, capped at d's replicas, with a description of the progress.
+//
+// It finds the new revision's ReplicaSet the way the Deployment controller
+// does (FindNewReplicaSet in k8s.io/kubernetes/pkg/controller/deployment/util):
+// the oldest ReplicaSet d controls whose pod template equals d's, ignoring the
+// pod-template-hash label. That package isn't meant to be imported, so this
+// copies the rule. The revision annotation can't stand in for it: when a
+// rollout returns to an earlier template, the controller reuses that
+// template's ReplicaSet and renumbers it, but sets d's annotation only on a
+// later sync, and a paused Deployment keeps the old ReplicaSet's revision. In
+// both cases the annotation names the outgoing ReplicaSet, whose pods would
+// count as new.
+func newRevisionProgress(d *appsv1.Deployment, replicaSets []appsv1.ReplicaSet, n int64) (bool, string) {
+	if d.Status.ObservedGeneration < d.Generation {
+		return false, "the controller hasn't observed the change yet"
 	}
-	for _, item := range replicaSets {
-		var rs appsv1.ReplicaSet
-		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(item.Object, &rs); err != nil {
-			return 0, fmt.Errorf("decoding ReplicaSet: %w", err)
+	want := n
+	if d.Spec.Replicas != nil {
+		want = min(n, int64(*d.Spec.Replicas))
+	}
+	var newRS *appsv1.ReplicaSet
+	for i := range replicaSets {
+		rs := &replicaSets[i]
+		if !metav1.IsControlledBy(rs, d) || !sameTemplate(&rs.Spec.Template, &d.Spec.Template) {
+			continue
 		}
-		if metav1.IsControlledBy(&rs, d) && rs.Annotations[revisionAnnotation] == revision {
-			return int64(rs.Status.AvailableReplicas), nil
+		if newRS == nil || rs.CreationTimestamp.Before(&newRS.CreationTimestamp) {
+			newRS = rs
 		}
 	}
-	return 0, nil
+	var available int64
+	if newRS != nil {
+		available = int64(newRS.Status.AvailableReplicas)
+	}
+	return available >= want, fmt.Sprintf("%d of %d pods of the new revision available", available, want)
+}
+
+// sameTemplate reports whether two pod templates are the same apart from the
+// pod-template-hash label the Deployment controller adds to its ReplicaSets,
+// as the controller's EqualIgnoreHash compares them.
+func sameTemplate(a, b *corev1.PodTemplateSpec) bool {
+	a, b = a.DeepCopy(), b.DeepCopy()
+	delete(a.Labels, appsv1.DefaultDeploymentUniqueLabelKey)
+	delete(b.Labels, appsv1.DefaultDeploymentUniqueLabelKey)
+	return equality.Semantic.DeepEqual(a, b)
 }
 
 // waitGone polls until the object no longer exists, and names the finalizers

@@ -358,8 +358,8 @@ func TestAccManifestWaitForReadyTimesOut(t *testing.T) {
 }
 
 // rollOutPartly plays the Deployment controller midway through a rollout of
-// the named Deployment: revision 1's ReplicaSet has 1 of 3 pods available,
-// so kstatus never computes the Deployment Current.
+// the named Deployment: the ReplicaSet for its template has 1 of 3 pods
+// available, so kstatus never computes the Deployment Current.
 func rollOutPartly(t *testing.T, name string) {
 	apps := clientset(t).AppsV1()
 	deployments, replicaSets := apps.Deployments("default"), apps.ReplicaSets("default")
@@ -371,7 +371,7 @@ func rollOutPartly(t *testing.T, name string) {
 			if d, err := deployments.Get(ctx, name, metav1.GetOptions{}); err == nil && d.Status.ObservedGeneration != d.Generation {
 				// Errors, such as a conflict with the provider's apply, retry
 				// on the next tick.
-				_ = startRevision(ctx, apps.Deployments("default"), replicaSets, d)
+				_ = startRollout(ctx, deployments, replicaSets, d)
 			}
 			select {
 			case <-ctx.Done():
@@ -381,23 +381,17 @@ func rollOutPartly(t *testing.T, name string) {
 	})
 }
 
-// startRevision numbers d revision 1, creates its ReplicaSet with one
-// available pod, and reports the rollout under way.
-func startRevision(ctx context.Context, deployments appsv1client.DeploymentInterface, replicaSets appsv1client.ReplicaSetInterface, d *appsv1.Deployment) error {
-	metav1.SetMetaDataAnnotation(&d.ObjectMeta, revisionAnnotation, "1")
-	d, err := deployments.Update(ctx, d, metav1.UpdateOptions{})
-	if err != nil {
-		return err
-	}
-	rs := &appsv1.ReplicaSet{
+// startRollout creates the ReplicaSet for d's template with one available
+// pod, and reports the rollout under way.
+func startRollout(ctx context.Context, deployments appsv1client.DeploymentInterface, replicaSets appsv1client.ReplicaSetInterface, d *appsv1.Deployment) error {
+	rs, err := replicaSets.Create(ctx, &appsv1.ReplicaSet{
 		Name:            d.Name + "-1",
 		Namespace:       d.Namespace,
 		Labels:          d.Spec.Template.Labels,
-		Annotations:     map[string]string{revisionAnnotation: "1"},
 		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(d, appsv1.SchemeGroupVersion.WithKind("Deployment"))},
 		Spec:            appsv1.ReplicaSetSpec{Replicas: d.Spec.Replicas, Selector: d.Spec.Selector, Template: d.Spec.Template},
-	}
-	if rs, err = replicaSets.Create(ctx, rs, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
+	}, metav1.CreateOptions{})
+	if err != nil && !apierrors.IsAlreadyExists(err) {
 		return err
 	} else if err == nil {
 		rs.Status = appsv1.ReplicaSetStatus{Replicas: 3, ReadyReplicas: 1, AvailableReplicas: 1, ObservedGeneration: rs.Generation}
@@ -469,6 +463,22 @@ resource "kube_manifest" "test" {
 		{"ready false", deploymentConfigWaiting("never", "1m", "{ ready = false }", 1), "ready must be true."},
 		{"no replicas", deploymentConfigWaiting("never", "1m", "{ available_replicas = 0 }", 1), "available_replicas must be at least 1."},
 		{"not a Deployment", configMap("{ available_replicas = 1 }"), "available_replicas only applies to Deployments"},
+		{"not a Deployment, data unknown at plan", providerConfig + `
+resource "terraform_data" "value" {
+  input = "x"
+}
+
+resource "kube_manifest" "test" {
+  cluster = "test"
+  wait    = { available_replicas = 1 }
+  manifest = {
+    apiVersion = "v1"
+    kind       = "ConfigMap"
+    metadata   = { name = "never", namespace = "default" }
+    data       = { a = terraform_data.value.output }
+  }
+}
+`, "available_replicas only applies to Deployments"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			resource.Test(t, resource.TestCase{

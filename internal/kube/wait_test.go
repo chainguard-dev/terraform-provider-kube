@@ -7,62 +7,109 @@ package kube
 
 import (
 	"testing"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 )
 
-func TestAvailableOfRevision(t *testing.T) {
-	d := &appsv1.Deployment{
-		Name:        "web",
-		UID:         k8stypes.UID("deploy-uid"),
-		Annotations: map[string]string{revisionAnnotation: "2"}}
-	owned := []metav1.OwnerReference{*metav1.NewControllerRef(d, appsv1.SchemeGroupVersion.WithKind("Deployment"))}
-	replicaSet := func(revision string, owners []metav1.OwnerReference, available int32) unstructured.Unstructured {
-		t.Helper()
-		obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&appsv1.ReplicaSet{
-			Annotations: map[string]string{revisionAnnotation: revision}, OwnerReferences: owners,
-			Status: appsv1.ReplicaSetStatus{AvailableReplicas: available},
-		})
-		if err != nil {
-			t.Fatal(err)
+func TestNewRevisionProgress(t *testing.T) {
+	template := func(image string) corev1.PodTemplateSpec {
+		return corev1.PodTemplateSpec{
+			Labels: map[string]string{"app": "web"},
+			Spec:   corev1.PodSpec{Containers: []corev1.Container{{Name: "web", Image: image}}},
 		}
-		return unstructured.Unstructured{Object: obj}
+	}
+	deployment := func(image string, replicas int32, observed int64) *appsv1.Deployment {
+		return &appsv1.Deployment{
+			Name: "web", UID: k8stypes.UID("deploy-uid"), Generation: 2,
+			Spec:   appsv1.DeploymentSpec{Replicas: &replicas, Template: template(image)},
+			Status: appsv1.DeploymentStatus{ObservedGeneration: observed},
+		}
+	}
+	owner := deployment("a", 3, 2)
+	created := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	replicaSet := func(image string, owned bool, age time.Duration, available int32) appsv1.ReplicaSet {
+		rs := appsv1.ReplicaSet{
+			CreationTimestamp: metav1.NewTime(created.Add(-age)),
+			Spec:              appsv1.ReplicaSetSpec{Template: template(image)},
+			Status:            appsv1.ReplicaSetStatus{AvailableReplicas: available},
+		}
+		// The controller labels each ReplicaSet's pods with its template hash.
+		rs.Spec.Template.Labels[appsv1.DefaultDeploymentUniqueLabelKey] = "hash-" + image
+		if owned {
+			rs.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(owner, appsv1.SchemeGroupVersion.WithKind("Deployment"))}
+		}
+		return rs
 	}
 
 	for _, tc := range []struct {
-		name        string
-		deployment  *appsv1.Deployment
-		replicaSets []unstructured.Unstructured
-		want        int64
+		name         string
+		deployment   *appsv1.Deployment
+		replicaSets  []appsv1.ReplicaSet
+		n            int64
+		wantDone     bool
+		wantProgress string
 	}{{
-		name:        "current revision counts",
-		deployment:  d,
-		replicaSets: []unstructured.Unstructured{replicaSet("1", owned, 5), replicaSet("2", owned, 3)},
-		want:        3,
+		name:         "enough pods of the new template",
+		deployment:   deployment("a", 3, 2),
+		replicaSets:  []appsv1.ReplicaSet{replicaSet("b", true, time.Hour, 3), replicaSet("a", true, 0, 1)},
+		n:            1,
+		wantDone:     true,
+		wantProgress: "1 of 1 pods of the new revision available",
 	}, {
-		name:        "only an older revision",
-		deployment:  d,
-		replicaSets: []unstructured.Unstructured{replicaSet("1", owned, 5)},
+		name:         "too few pods of the new template",
+		deployment:   deployment("a", 3, 2),
+		replicaSets:  []appsv1.ReplicaSet{replicaSet("b", true, time.Hour, 3), replicaSet("a", true, 0, 1)},
+		n:            2,
+		wantProgress: "1 of 2 pods of the new revision available",
 	}, {
-		name:        "another owner's ReplicaSet",
-		deployment:  d,
-		replicaSets: []unstructured.Unstructured{replicaSet("2", nil, 3)},
+		// A revert reuses the earlier template's ReplicaSet; the outgoing one
+		// is fully available and must not count.
+		name:         "reverted template counts only its own ReplicaSet",
+		deployment:   deployment("a", 3, 2),
+		replicaSets:  []appsv1.ReplicaSet{replicaSet("a", true, time.Hour, 0), replicaSet("b", true, 0, 3)},
+		n:            1,
+		wantProgress: "0 of 1 pods of the new revision available",
 	}, {
-		name:        "no revision yet",
-		deployment:  &appsv1.Deployment{UID: d.UID},
-		replicaSets: []unstructured.Unstructured{replicaSet("2", owned, 3)},
+		// A paused Deployment gets no ReplicaSet for its new template.
+		name:         "no ReplicaSet for the new template yet",
+		deployment:   deployment("a", 3, 2),
+		replicaSets:  []appsv1.ReplicaSet{replicaSet("b", true, time.Hour, 3)},
+		n:            1,
+		wantProgress: "0 of 1 pods of the new revision available",
+	}, {
+		name:         "another owner's ReplicaSet",
+		deployment:   deployment("a", 3, 2),
+		replicaSets:  []appsv1.ReplicaSet{replicaSet("a", false, 0, 3)},
+		n:            1,
+		wantProgress: "0 of 1 pods of the new revision available",
+	}, {
+		name:         "the oldest matching ReplicaSet counts",
+		deployment:   deployment("a", 3, 2),
+		replicaSets:  []appsv1.ReplicaSet{replicaSet("a", true, 0, 3), replicaSet("a", true, time.Hour, 1)},
+		n:            2,
+		wantProgress: "1 of 2 pods of the new revision available",
+	}, {
+		name:         "capped at the Deployment's replicas",
+		deployment:   deployment("a", 2, 2),
+		replicaSets:  []appsv1.ReplicaSet{replicaSet("a", true, 0, 2)},
+		n:            5,
+		wantDone:     true,
+		wantProgress: "2 of 2 pods of the new revision available",
+	}, {
+		name:         "controller behind",
+		deployment:   deployment("a", 3, 1),
+		replicaSets:  []appsv1.ReplicaSet{replicaSet("a", true, 0, 3)},
+		n:            1,
+		wantProgress: "the controller hasn't observed the change yet",
 	}} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := availableOfRevision(tc.deployment, tc.replicaSets)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got != tc.want {
-				t.Errorf("availableOfRevision: got = %d, want = %d", got, tc.want)
+			done, progress := newRevisionProgress(tc.deployment, tc.replicaSets, tc.n)
+			if done != tc.wantDone || progress != tc.wantProgress {
+				t.Errorf("newRevisionProgress: got = (%t, %q), want = (%t, %q)", done, progress, tc.wantDone, tc.wantProgress)
 			}
 		})
 	}
