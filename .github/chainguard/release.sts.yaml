@@ -1,5 +1,5 @@
 issuer: https://token.actions.githubusercontent.com
-subject: repo:chainguard-dev/terraform-provider-kube:ref:refs/heads/main
+subject: repo:chainguard-dev@87436699/terraform-provider-kube@1473168232:ref:refs/heads/main
 claim_pattern:
   job_workflow_ref: chainguard-dev/terraform-provider-kube/.github/workflows/release.yml@refs/heads/main
 
