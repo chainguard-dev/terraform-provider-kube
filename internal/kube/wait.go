@@ -108,16 +108,16 @@ func waitAvailable(ctx context.Context, deployments, replicaSets dynamic.Resourc
 // newRevisionProgress reports whether n pods of d's new revision are
 // available, capped at d's replicas, with a description of the progress.
 //
-// It finds the new revision's ReplicaSet the way the Deployment controller
-// does (FindNewReplicaSet in k8s.io/kubernetes/pkg/controller/deployment/util):
-// the oldest ReplicaSet d controls whose pod template equals d's, ignoring the
-// pod-template-hash label, with ties broken by name. That package isn't meant to be imported, so this
-// copies the rule. The revision annotation can't stand in for it: when a
-// rollout returns to an earlier template, the controller reuses that
-// template's ReplicaSet and renumbers it, but sets d's annotation only on a
-// later sync, and a paused Deployment keeps the old ReplicaSet's revision. In
-// both cases the annotation names the outgoing ReplicaSet, whose pods would
-// count as new.
+// It finds the new revision's ReplicaSet the way the Deployment controller does
+// (FindNewReplicaSet in k8s.io/kubernetes/pkg/controller/deployment/util): the
+// oldest ReplicaSet d controls whose pod template equals d's, ignoring the
+// pod-template-hash label, with ties broken by name. That package isn't meant
+// to be imported, so this copies the rule. The revision annotation can't stand
+// in for it: when a rollout returns to an earlier template, the controller
+// reuses that template's ReplicaSet and renumbers it, but sets d's annotation
+// only on a later sync, and a paused Deployment keeps the old ReplicaSet's
+// revision. In both cases the annotation names the outgoing ReplicaSet, whose
+// pods would count as new.
 func newRevisionProgress(d *appsv1.Deployment, replicaSets []appsv1.ReplicaSet, n int64) (bool, string) {
 	if d.Status.ObservedGeneration < d.Generation {
 		return false, "the controller hasn't observed the change yet"
