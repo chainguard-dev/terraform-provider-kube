@@ -41,10 +41,11 @@ const (
 )
 
 var (
-	_ resource.Resource                = (*manifestResource)(nil)
-	_ resource.ResourceWithConfigure   = (*manifestResource)(nil)
-	_ resource.ResourceWithModifyPlan  = (*manifestResource)(nil)
-	_ resource.ResourceWithImportState = (*manifestResource)(nil)
+	_ resource.Resource                   = (*manifestResource)(nil)
+	_ resource.ResourceWithConfigure      = (*manifestResource)(nil)
+	_ resource.ResourceWithModifyPlan     = (*manifestResource)(nil)
+	_ resource.ResourceWithImportState    = (*manifestResource)(nil)
+	_ resource.ResourceWithValidateConfig = (*manifestResource)(nil)
 )
 
 func newManifestResource() resource.Resource {
@@ -59,10 +60,22 @@ type manifestModel struct {
 	ID               types.String  `tfsdk:"id"`
 	Cluster          types.String  `tfsdk:"cluster"`
 	Manifest         types.Dynamic `tfsdk:"manifest"`
-	WaitForReady     types.Bool    `tfsdk:"wait_for_ready"`
+	Wait             types.Object  `tfsdk:"wait"`
 	ForceConflicts   types.Bool    `tfsdk:"force_conflicts"`
 	Timeout          types.String  `tfsdk:"timeout"`
 	DefaultNamespace types.String  `tfsdk:"default_namespace"`
+}
+
+// waitModel is the wait attribute, which ValidateConfig holds to exactly one
+// set field.
+type waitModel struct {
+	Ready             types.Bool  `tfsdk:"ready"`
+	AvailableReplicas types.Int64 `tfsdk:"available_replicas"`
+}
+
+var waitAttrTypes = map[string]attr.Type{
+	"ready":              types.BoolType,
+	"available_replicas": types.Int64Type,
 }
 
 func (r *manifestResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -87,11 +100,19 @@ func (r *manifestResource) Schema(_ context.Context, _ resource.SchemaRequest, r
 				Description: "The object, as an HCL object. Null attributes are left out.",
 				Required:    true,
 			},
-			"wait_for_ready": schema.BoolAttribute{
-				Description: "Wait after each apply until the object reports ready (kstatus Current). Defaults to false.",
+			"wait": schema.SingleNestedAttribute{
+				Description: "What to wait for after each apply, up to timeout. Set exactly one of its attributes. Without it, the apply doesn't wait.",
 				Optional:    true,
-				Computed:    true,
-				Default:     booldefault.StaticBool(false),
+				Attributes: map[string]schema.Attribute{
+					"ready": schema.BoolAttribute{
+						Description: "Wait until the object reports ready (kstatus Current), which for a Deployment means its whole rollout: every pod of the new revision available and the old ones gone. Must be true when set.",
+						Optional:    true,
+					},
+					"available_replicas": schema.Int64Attribute{
+						Description: "Deployments only: wait until this many pods of the new revision are available, or as many as the Deployment has replicas when that is fewer. The rollout carries on after the apply. Needs list permission on the namespace's ReplicaSets.",
+						Optional:    true,
+					},
+				},
 			},
 			"force_conflicts": schema.BoolAttribute{
 				Description: "Take over fields another field manager owns with a different value. When false, such a conflict fails the plan and the apply instead. Defaults to true.",
@@ -124,6 +145,43 @@ func (r *manifestResource) Configure(_ context.Context, req resource.ConfigureRe
 		return
 	}
 	r.clusters = set
+}
+
+// ValidateConfig checks the wait attribute: exactly one kind of wait, and a
+// partial rollout wait only on a Deployment.
+func (r *manifestResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var config manifestModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
+	if resp.Diagnostics.HasError() || config.Wait.IsNull() || config.Wait.IsUnknown() {
+		return
+	}
+	var w waitModel
+	resp.Diagnostics.Append(config.Wait.As(ctx, &w, basetypes.ObjectAsOptions{})...)
+	if resp.Diagnostics.HasError() || w.Ready.IsUnknown() || w.AvailableReplicas.IsUnknown() {
+		return
+	}
+	waitPath := path.Root("wait")
+	switch {
+	case w.Ready.IsNull() == w.AvailableReplicas.IsNull():
+		resp.Diagnostics.AddAttributeError(waitPath, "Invalid wait", "Set exactly one of ready and available_replicas.")
+	case !w.Ready.IsNull() && !w.Ready.ValueBool():
+		resp.Diagnostics.AddAttributeError(waitPath.AtName("ready"), "Invalid wait", "ready must be true. Remove wait to not wait.")
+	case !w.AvailableReplicas.IsNull() && w.AvailableReplicas.ValueInt64() < 1:
+		resp.Diagnostics.AddAttributeError(waitPath.AtName("available_replicas"), "Invalid wait", "available_replicas must be at least 1.")
+	case !w.AvailableReplicas.IsNull():
+		// Only the kind has to be known: an image built in the same apply must
+		// not put the check off until then.
+		apiVersion, versionKnown := stringAt(config.Manifest, "apiVersion")
+		kind, kindKnown := stringAt(config.Manifest, "kind")
+		// A manifest without an apiVersion or kind fails its own checks.
+		if !versionKnown || !kindKnown || apiVersion == "" || kind == "" {
+			return
+		}
+		if gv, _ := k8sschema.ParseGroupVersion(apiVersion); gv.Group != "apps" || kind != "Deployment" {
+			resp.Diagnostics.AddAttributeError(waitPath.AtName("available_replicas"), "Invalid wait",
+				fmt.Sprintf("available_replicas only applies to apps Deployments, and this manifest is a %s %s. Use ready = true instead.", apiVersion, kind))
+		}
+	}
 }
 
 // ModifyPlan replaces the object when its identity changes: server-side apply
@@ -245,8 +303,8 @@ func (r *manifestResource) Create(ctx context.Context, req resource.CreateReques
 	// object that never gets ready stays tracked, tainted, and is replaced or
 	// destroyed by a later run instead of left behind.
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
-	if err := r.waitForReady(ctx, &plan); err != nil {
-		resp.Diagnostics.AddError("Waiting for readiness", err.Error())
+	if err := r.waitAfterApply(ctx, &plan); err != nil {
+		resp.Diagnostics.AddError("Waiting after apply", err.Error())
 	}
 }
 
@@ -276,8 +334,8 @@ func (r *manifestResource) Update(ctx context.Context, req resource.UpdateReques
 		return
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
-	if err := r.waitForReady(ctx, &plan); err != nil {
-		resp.Diagnostics.AddError("Waiting for readiness", err.Error())
+	if err := r.waitAfterApply(ctx, &plan); err != nil {
+		resp.Diagnostics.AddError("Waiting after apply", err.Error())
 	}
 }
 
@@ -392,7 +450,7 @@ func (r *manifestResource) ImportState(ctx context.Context, req resource.ImportS
 		ID:               types.StringValue(req.ID),
 		Cluster:          types.StringValue(cluster),
 		Manifest:         types.DynamicValue(manifest),
-		WaitForReady:     types.BoolValue(false),
+		Wait:             types.ObjectNull(waitAttrTypes),
 		ForceConflicts:   types.BoolValue(true),
 		Timeout:          types.StringValue(defaultTimeout),
 		DefaultNamespace: types.StringNull(),
@@ -440,11 +498,14 @@ func (r *manifestResource) apply(ctx context.Context, plan *manifestModel) error
 	return nil
 }
 
-// waitForReady waits for the applied object to report ready, when the plan
-// asks for it.
-func (r *manifestResource) waitForReady(ctx context.Context, plan *manifestModel) error {
-	if !plan.WaitForReady.ValueBool() {
+// waitAfterApply waits for what the plan's wait attribute asks for, if anything.
+func (r *manifestResource) waitAfterApply(ctx context.Context, plan *manifestModel) error {
+	if plan.Wait.IsNull() {
 		return nil
+	}
+	var w waitModel
+	if diags := plan.Wait.As(ctx, &w, basetypes.ObjectAsOptions{}); diags.HasError() {
+		return fmt.Errorf("reading wait: %v", diags)
 	}
 	timeout, err := time.ParseDuration(plan.Timeout.ValueString())
 	if err != nil {
@@ -458,7 +519,17 @@ func (r *manifestResource) waitForReady(ctx context.Context, plan *manifestModel
 	if err != nil {
 		return err
 	}
-	if err := waitReady(ctx, ri, u.GetName(), timeout); err != nil {
+	if w.AvailableReplicas.IsNull() {
+		err = waitReady(ctx, ri, u.GetName(), timeout)
+	} else {
+		var c *clusterClient
+		if c, err = r.clusters.client(ctx, plan.Cluster.ValueString()); err != nil {
+			return err
+		}
+		replicaSets := c.dynamic.Resource(replicaSetsResource).Namespace(u.GetNamespace())
+		err = waitAvailable(ctx, ri, replicaSets, u.GetName(), w.AvailableReplicas.ValueInt64(), timeout)
+	}
+	if err != nil {
 		return fmt.Errorf("waiting for %s: %w", identity(u), err)
 	}
 	return nil
