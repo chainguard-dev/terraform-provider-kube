@@ -173,13 +173,13 @@ func (r *manifestResource) ValidateConfig(ctx context.Context, req resource.Vali
 		// not put the check off until then.
 		apiVersion, versionKnown := stringAt(config.Manifest, "apiVersion")
 		kind, kindKnown := stringAt(config.Manifest, "kind")
-		// A manifest without a kind fails its own checks.
-		if !versionKnown || !kindKnown || kind == "" {
+		// A manifest without an apiVersion or kind fails its own checks.
+		if !versionKnown || !kindKnown || apiVersion == "" || kind == "" {
 			return
 		}
 		if gv, _ := k8sschema.ParseGroupVersion(apiVersion); gv.Group != "apps" || kind != "Deployment" {
 			resp.Diagnostics.AddAttributeError(waitPath.AtName("available_replicas"), "Invalid wait",
-				fmt.Sprintf("available_replicas only applies to Deployments, and this manifest is a %s. Use ready = true instead.", kind))
+				fmt.Sprintf("available_replicas only applies to apps Deployments, and this manifest is a %s %s. Use ready = true instead.", apiVersion, kind))
 		}
 	}
 }

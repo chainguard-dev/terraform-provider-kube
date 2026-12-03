@@ -478,7 +478,14 @@ resource "kube_manifest" "test" {
 		{"neither set", deploymentConfigWaiting("never", "1m", "{}", 1), "Set exactly one of ready and available_replicas."},
 		{"ready false", deploymentConfigWaiting("never", "1m", "{ ready = false }", 1), "ready must be true."},
 		{"no replicas", deploymentConfigWaiting("never", "1m", "{ available_replicas = 0 }", 1), "available_replicas must be at least 1."},
-		{"not a Deployment", configMap("{ available_replicas = 1 }"), "available_replicas only applies to Deployments"},
+		{"not a Deployment", configMap("{ available_replicas = 1 }"), "available_replicas only applies to apps Deployments"},
+		{"a Deployment in another group", providerConfig + `
+resource "kube_manifest" "test" {
+  cluster  = "test"
+  wait     = { available_replicas = 1 }
+  manifest = { apiVersion = "example.com/v1", kind = "Deployment", metadata = { name = "never", namespace = "default" } }
+}
+`, "available_replicas only applies to apps Deployments"},
 		{"not a Deployment, data unknown at plan", providerConfig + `
 resource "terraform_data" "value" {
   input = "x"
@@ -494,7 +501,7 @@ resource "kube_manifest" "test" {
     data       = { a = terraform_data.value.output }
   }
 }
-`, "available_replicas only applies to Deployments"},
+`, "available_replicas only applies to apps Deployments"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			resource.Test(t, resource.TestCase{
@@ -541,6 +548,17 @@ resource "kube_manifest" "test" {
 }
 `, name, tc.input, tc.wait),
 					ExpectError: literal(tc.want),
+				}, {
+					// The rejected apply must not have created the object: a
+					// created one would be tainted in state and removed by
+					// destroy, which CheckDestroy can't tell apart.
+					PreConfig: func() {
+						_, err := clientset(t).CoreV1().ConfigMaps("default").Get(t.Context(), name, metav1.GetOptions{})
+						if !apierrors.IsNotFound(err) {
+							t.Fatalf("ConfigMap %s after the rejected apply: got err = %v, want not found", name, err)
+						}
+					},
+					Config: providerConfig,
 				}},
 			})
 		})

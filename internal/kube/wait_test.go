@@ -12,6 +12,8 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 )
 
@@ -29,9 +31,18 @@ func TestNewRevisionProgress(t *testing.T) {
 			Status: appsv1.DeploymentStatus{ObservedGeneration: observed},
 		}
 	}
+	// toMap is a template as the API server returns it.
+	toMap := func(tpl corev1.PodTemplateSpec) map[string]any {
+		t.Helper()
+		m, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&tpl)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
 	owner := deployment("a", 3, 2)
 	created := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	replicaSet := func(image string, owned bool, age time.Duration, available int32) appsv1.ReplicaSet {
+	replicaSet := func(image string, owned bool, age time.Duration, available int32) listedReplicaSet {
 		rs := appsv1.ReplicaSet{
 			CreationTimestamp: metav1.NewTime(created.Add(-age)),
 			Spec:              appsv1.ReplicaSetSpec{Template: template(image)},
@@ -42,27 +53,28 @@ func TestNewRevisionProgress(t *testing.T) {
 		if owned {
 			rs.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(owner, appsv1.SchemeGroupVersion.WithKind("Deployment"))}
 		}
-		return rs
+		return listedReplicaSet{ReplicaSet: rs, template: toMap(rs.Spec.Template)}
 	}
 
 	for _, tc := range []struct {
 		name         string
 		deployment   *appsv1.Deployment
-		replicaSets  []appsv1.ReplicaSet
+		template     map[string]any // the Deployment's template when not nil
+		replicaSets  []listedReplicaSet
 		n            int64
 		wantDone     bool
 		wantProgress string
 	}{{
 		name:         "enough pods of the new template",
 		deployment:   deployment("a", 3, 2),
-		replicaSets:  []appsv1.ReplicaSet{replicaSet("b", true, time.Hour, 3), replicaSet("a", true, 0, 1)},
+		replicaSets:  []listedReplicaSet{replicaSet("b", true, time.Hour, 3), replicaSet("a", true, 0, 1)},
 		n:            1,
 		wantDone:     true,
 		wantProgress: "1 of 1 pods of the new revision available",
 	}, {
 		name:         "too few pods of the new template",
 		deployment:   deployment("a", 3, 2),
-		replicaSets:  []appsv1.ReplicaSet{replicaSet("b", true, time.Hour, 3), replicaSet("a", true, 0, 1)},
+		replicaSets:  []listedReplicaSet{replicaSet("b", true, time.Hour, 3), replicaSet("a", true, 0, 1)},
 		n:            2,
 		wantProgress: "1 of 2 pods of the new revision available",
 	}, {
@@ -70,55 +82,74 @@ func TestNewRevisionProgress(t *testing.T) {
 		// is fully available and must not count.
 		name:         "reverted template counts only its own ReplicaSet",
 		deployment:   deployment("a", 3, 2),
-		replicaSets:  []appsv1.ReplicaSet{replicaSet("a", true, time.Hour, 0), replicaSet("b", true, 0, 3)},
+		replicaSets:  []listedReplicaSet{replicaSet("a", true, time.Hour, 0), replicaSet("b", true, 0, 3)},
 		n:            1,
 		wantProgress: "0 of 1 pods of the new revision available",
 	}, {
 		// A paused Deployment gets no ReplicaSet for its new template.
 		name:         "no ReplicaSet for the new template yet",
 		deployment:   deployment("a", 3, 2),
-		replicaSets:  []appsv1.ReplicaSet{replicaSet("b", true, time.Hour, 3)},
+		replicaSets:  []listedReplicaSet{replicaSet("b", true, time.Hour, 3)},
 		n:            1,
 		wantProgress: "0 of 1 pods of the new revision available",
 	}, {
 		name:         "another owner's ReplicaSet",
 		deployment:   deployment("a", 3, 2),
-		replicaSets:  []appsv1.ReplicaSet{replicaSet("a", false, 0, 3)},
+		replicaSets:  []listedReplicaSet{replicaSet("a", false, 0, 3)},
 		n:            1,
 		wantProgress: "0 of 1 pods of the new revision available",
 	}, {
 		name:         "the oldest matching ReplicaSet counts",
 		deployment:   deployment("a", 3, 2),
-		replicaSets:  []appsv1.ReplicaSet{replicaSet("a", true, 0, 3), replicaSet("a", true, time.Hour, 1)},
+		replicaSets:  []listedReplicaSet{replicaSet("a", true, 0, 3), replicaSet("a", true, time.Hour, 1)},
 		n:            2,
 		wantProgress: "1 of 2 pods of the new revision available",
 	}, {
 		name:       "a tie on creation time goes to the first name",
 		deployment: deployment("a", 3, 2),
-		replicaSets: func() []appsv1.ReplicaSet {
+		replicaSets: func() []listedReplicaSet {
 			later, earlier := replicaSet("a", true, 0, 1), replicaSet("a", true, 0, 3)
 			later.Name, earlier.Name = "web-b", "web-a"
-			return []appsv1.ReplicaSet{later, earlier}
+			return []listedReplicaSet{later, earlier}
 		}(),
 		n:            3,
 		wantDone:     true,
 		wantProgress: "3 of 3 pods of the new revision available",
 	}, {
+		// A field this client's types don't know survives in the raw template,
+		// so the outgoing ReplicaSet without it doesn't match.
+		name:       "a field the client doesn't know",
+		deployment: deployment("a", 3, 2),
+		template: func() map[string]any {
+			m := toMap(template("a"))
+			if err := unstructured.SetNestedField(m, "x", "spec", "futureField"); err != nil {
+				t.Fatal(err)
+			}
+			return m
+		}(),
+		replicaSets:  []listedReplicaSet{replicaSet("a", true, time.Hour, 3)},
+		n:            1,
+		wantProgress: "0 of 1 pods of the new revision available",
+	}, {
 		name:         "capped at the Deployment's replicas",
 		deployment:   deployment("a", 2, 2),
-		replicaSets:  []appsv1.ReplicaSet{replicaSet("a", true, 0, 2)},
+		replicaSets:  []listedReplicaSet{replicaSet("a", true, 0, 2)},
 		n:            5,
 		wantDone:     true,
 		wantProgress: "2 of 2 pods of the new revision available",
 	}, {
 		name:         "controller behind",
 		deployment:   deployment("a", 3, 1),
-		replicaSets:  []appsv1.ReplicaSet{replicaSet("a", true, 0, 3)},
+		replicaSets:  []listedReplicaSet{replicaSet("a", true, 0, 3)},
 		n:            1,
 		wantProgress: "the controller hasn't observed the change yet",
 	}} {
 		t.Run(tc.name, func(t *testing.T) {
-			done, progress := newRevisionProgress(tc.deployment, tc.replicaSets, tc.n)
+			tpl := tc.template
+			if tpl == nil {
+				tpl = toMap(tc.deployment.Spec.Template)
+			}
+			done, progress := newRevisionProgress(tc.deployment, tpl, tc.replicaSets, tc.n)
 			if done != tc.wantDone || progress != tc.wantProgress {
 				t.Errorf("newRevisionProgress: got = (%t, %q), want = (%t, %q)", done, progress, tc.wantDone, tc.wantProgress)
 			}

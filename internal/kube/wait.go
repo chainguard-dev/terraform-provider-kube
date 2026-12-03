@@ -12,10 +12,10 @@ import (
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
-	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8sschema "k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -89,14 +89,16 @@ func waitAvailable(ctx context.Context, deployments, replicaSets dynamic.Resourc
 		if err != nil {
 			return false, fmt.Errorf("listing ReplicaSets: %w", err)
 		}
-		owned := make([]appsv1.ReplicaSet, len(list.Items))
+		listed := make([]listedReplicaSet, len(list.Items))
 		for i, item := range list.Items {
-			if err := runtime.DefaultUnstructuredConverter.FromUnstructured(item.Object, &owned[i]); err != nil {
+			if err := runtime.DefaultUnstructuredConverter.FromUnstructured(item.Object, &listed[i].ReplicaSet); err != nil {
 				return false, fmt.Errorf("decoding ReplicaSet: %w", err)
 			}
+			listed[i].template, _, _ = unstructured.NestedMap(item.Object, "spec", "template")
 		}
+		template, _, _ := unstructured.NestedMap(u.Object, "spec", "template")
 		var done bool
-		done, progress = newRevisionProgress(&d, owned, n)
+		done, progress = newRevisionProgress(&d, template, listed, n)
 		return done, nil
 	})
 	if wait.Interrupted(err) && progress != "" {
@@ -105,8 +107,16 @@ func waitAvailable(ctx context.Context, deployments, replicaSets dynamic.Resourc
 	return err
 }
 
+// listedReplicaSet is a ReplicaSet with its pod template as the API server
+// returned it.
+type listedReplicaSet struct {
+	appsv1.ReplicaSet
+	template map[string]any
+}
+
 // newRevisionProgress reports whether n pods of d's new revision are
 // available, capped at d's replicas, with a description of the progress.
+// template is d's pod template as the API server returned it.
 //
 // It finds the new revision's ReplicaSet the way the Deployment controller does
 // (FindNewReplicaSet in k8s.io/kubernetes/pkg/controller/deployment/util): the
@@ -118,7 +128,12 @@ func waitAvailable(ctx context.Context, deployments, replicaSets dynamic.Resourc
 // only on a later sync, and a paused Deployment keeps the old ReplicaSet's
 // revision. In both cases the annotation names the outgoing ReplicaSet, whose
 // pods would count as new.
-func newRevisionProgress(d *appsv1.Deployment, replicaSets []appsv1.ReplicaSet, n int64) (bool, string) {
+//
+// The templates are compared as the API server returned them rather than as
+// decoded structs: decoding drops fields this client's types don't know, and
+// an apply that changes only such a field would otherwise match the outgoing
+// ReplicaSet too.
+func newRevisionProgress(d *appsv1.Deployment, template map[string]any, replicaSets []listedReplicaSet, n int64) (bool, string) {
 	if d.Status.ObservedGeneration < d.Generation {
 		return false, "the controller hasn't observed the change yet"
 	}
@@ -128,8 +143,8 @@ func newRevisionProgress(d *appsv1.Deployment, replicaSets []appsv1.ReplicaSet, 
 	}
 	var newRS *appsv1.ReplicaSet
 	for i := range replicaSets {
-		rs := &replicaSets[i]
-		if !metav1.IsControlledBy(rs, d) || !sameTemplate(&rs.Spec.Template, &d.Spec.Template) {
+		rs := &replicaSets[i].ReplicaSet
+		if !metav1.IsControlledBy(rs, d) || !sameTemplate(replicaSets[i].template, template) {
 			continue
 		}
 		if newRS == nil || olderReplicaSet(rs, newRS) {
@@ -155,10 +170,10 @@ func olderReplicaSet(a, b *appsv1.ReplicaSet) bool {
 // sameTemplate reports whether two pod templates are the same apart from the
 // pod-template-hash label the Deployment controller adds to its ReplicaSets,
 // as the controller's EqualIgnoreHash compares them.
-func sameTemplate(a, b *corev1.PodTemplateSpec) bool {
-	a, b = a.DeepCopy(), b.DeepCopy()
-	delete(a.Labels, appsv1.DefaultDeploymentUniqueLabelKey)
-	delete(b.Labels, appsv1.DefaultDeploymentUniqueLabelKey)
+func sameTemplate(a, b map[string]any) bool {
+	a, b = runtime.DeepCopyJSON(a), runtime.DeepCopyJSON(b)
+	unstructured.RemoveNestedField(a, "metadata", "labels", appsv1.DefaultDeploymentUniqueLabelKey)
+	unstructured.RemoveNestedField(b, "metadata", "labels", appsv1.DefaultDeploymentUniqueLabelKey)
 	return equality.Semantic.DeepEqual(a, b)
 }
 
