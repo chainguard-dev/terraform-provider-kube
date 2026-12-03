@@ -11,6 +11,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 )
 
@@ -98,6 +99,32 @@ func TestNewRevisionProgress(t *testing.T) {
 			done, progress := newRevisionProgress(tc.deployment, tc.replicaSets, tc.n)
 			if done != tc.wantDone || progress != tc.wantProgress {
 				t.Errorf("newRevisionProgress: got = (%t, %q), want = (%t, %q)", done, progress, tc.wantDone, tc.wantProgress)
+			}
+		})
+	}
+}
+
+func TestStaleDeadline(t *testing.T) {
+	object := func(apiVersion, kind string, status map[string]any) *unstructured.Unstructured {
+		u := &unstructured.Unstructured{Object: map[string]any{"apiVersion": apiVersion, "kind": kind}}
+		if status != nil {
+			u.Object["status"] = status
+		}
+		return u
+	}
+	for _, tc := range []struct {
+		name   string
+		object *unstructured.Unstructured
+		want   bool
+	}{
+		{"Deployment without pods of the new revision", object("apps/v1", "Deployment", map[string]any{"updatedReplicas": int64(0)}), true},
+		{"Deployment without an updated count", object("apps/v1", "Deployment", map[string]any{}), true},
+		{"Deployment with pods of the new revision", object("apps/v1", "Deployment", map[string]any{"updatedReplicas": int64(2)}), false},
+		{"another kind", object("batch/v1", "Job", nil), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := staleDeadline(tc.object); got != tc.want {
+				t.Errorf("staleDeadline: got = %t, want = %t", got, tc.want)
 			}
 		})
 	}
