@@ -105,7 +105,7 @@ func (r *manifestResource) Schema(_ context.Context, _ resource.SchemaRequest, r
 				Optional:    true,
 				Attributes: map[string]schema.Attribute{
 					"ready": schema.BoolAttribute{
-						Description: "Wait until the object reports ready (kstatus Current), which for a Deployment means every pod of the new revision is ready. Must be true when set.",
+						Description: "Wait until the object reports ready (kstatus Current), which for a Deployment means its whole rollout: every pod of the new revision available and the old ones gone. Must be true when set.",
 						Optional:    true,
 					},
 					"available_replicas": schema.Int64Attribute{
@@ -304,7 +304,7 @@ func (r *manifestResource) Create(ctx context.Context, req resource.CreateReques
 	// destroyed by a later run instead of left behind.
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 	if err := r.waitAfterApply(ctx, &plan); err != nil {
-		resp.Diagnostics.AddError("Waiting for readiness", err.Error())
+		resp.Diagnostics.AddError("Waiting after apply", err.Error())
 	}
 }
 
@@ -335,7 +335,7 @@ func (r *manifestResource) Update(ctx context.Context, req resource.UpdateReques
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 	if err := r.waitAfterApply(ctx, &plan); err != nil {
-		resp.Diagnostics.AddError("Waiting for readiness", err.Error())
+		resp.Diagnostics.AddError("Waiting after apply", err.Error())
 	}
 }
 

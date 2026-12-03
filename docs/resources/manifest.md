@@ -74,7 +74,7 @@ resource "kube_manifest" "web" {
 Optional:
 
 - `available_replicas` (Number) Deployments only: wait until this many pods of the new revision are available, or as many as the Deployment has replicas when that is fewer. The rollout carries on after the apply. Needs list permission on the namespace's ReplicaSets.
-- `ready` (Boolean) Wait until the object reports ready (kstatus Current), which for a Deployment means every pod of the new revision is ready. Must be true when set.
+- `ready` (Boolean) Wait until the object reports ready (kstatus Current), which for a Deployment means its whole rollout: every pod of the new revision available and the old ones gone. Must be true when set.
 
 ## Import
 

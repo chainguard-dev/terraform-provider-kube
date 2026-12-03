@@ -357,10 +357,18 @@ func TestAccManifestWaitForReadyTimesOut(t *testing.T) {
 	})
 }
 
+// progressing is the Progressing condition of a rollout under way, and
+// stalled that of one past its progress deadline.
+var (
+	progressing = appsv1.DeploymentCondition{Type: appsv1.DeploymentProgressing, Status: corev1.ConditionTrue, Reason: "ReplicaSetUpdated"}
+	stalled     = appsv1.DeploymentCondition{Type: appsv1.DeploymentProgressing, Status: corev1.ConditionFalse, Reason: "ProgressDeadlineExceeded"}
+)
+
 // rollOutPartly plays the Deployment controller midway through a rollout of
-// the named Deployment: the ReplicaSet for its template has 1 of 3 pods
-// available, so kstatus never computes the Deployment Current.
-func rollOutPartly(t *testing.T, name string) {
+// the named Deployment: the new revision's ReplicaSet has 1 of 3 pods
+// available, so kstatus never computes the Deployment Current. condition is
+// the rollout's Progressing condition.
+func rollOutPartly(t *testing.T, name string, condition appsv1.DeploymentCondition) {
 	apps := clientset(t).AppsV1()
 	deployments, replicaSets := apps.Deployments("default"), apps.ReplicaSets("default")
 	var wg sync.WaitGroup
@@ -371,7 +379,7 @@ func rollOutPartly(t *testing.T, name string) {
 			if d, err := deployments.Get(ctx, name, metav1.GetOptions{}); err == nil && d.Status.ObservedGeneration != d.Generation {
 				// Errors, such as a conflict with the provider's apply, retry
 				// on the next tick.
-				_ = startRollout(ctx, deployments, replicaSets, d)
+				_ = startRollout(ctx, deployments, replicaSets, d, condition)
 			}
 			select {
 			case <-ctx.Done():
@@ -381,13 +389,14 @@ func rollOutPartly(t *testing.T, name string) {
 	})
 }
 
-// startRollout creates the ReplicaSet for d's template with one available
-// pod, and reports the rollout under way.
-func startRollout(ctx context.Context, deployments appsv1client.DeploymentInterface, replicaSets appsv1client.ReplicaSetInterface, d *appsv1.Deployment) error {
+// startRollout creates revision 1's ReplicaSet with one available pod, and
+// reports the rollout with condition.
+func startRollout(ctx context.Context, deployments appsv1client.DeploymentInterface, replicaSets appsv1client.ReplicaSetInterface, d *appsv1.Deployment, condition appsv1.DeploymentCondition) error {
 	rs, err := replicaSets.Create(ctx, &appsv1.ReplicaSet{
 		Name:            d.Name + "-1",
 		Namespace:       d.Namespace,
 		Labels:          d.Spec.Template.Labels,
+		Annotations:     map[string]string{revisionAnnotation: "1"},
 		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(d, appsv1.SchemeGroupVersion.WithKind("Deployment"))},
 		Spec:            appsv1.ReplicaSetSpec{Replicas: d.Spec.Replicas, Selector: d.Spec.Selector, Template: d.Spec.Template},
 	}, metav1.CreateOptions{})
@@ -405,9 +414,7 @@ func startRollout(ctx context.Context, deployments appsv1client.DeploymentInterf
 		UpdatedReplicas:    3,
 		ReadyReplicas:      1,
 		AvailableReplicas:  1,
-		Conditions: []appsv1.DeploymentCondition{
-			{Type: appsv1.DeploymentProgressing, Status: corev1.ConditionTrue, Reason: "ReplicaSetUpdated"},
-		},
+		Conditions:         []appsv1.DeploymentCondition{condition},
 	}
 	_, err = deployments.UpdateStatus(ctx, d, metav1.UpdateOptions{})
 	return err
@@ -416,7 +423,7 @@ func startRollout(ctx context.Context, deployments appsv1client.DeploymentInterf
 func TestAccManifestWaitAvailableReplicas(t *testing.T) {
 	skipUnlessAcc(t)
 	name := acctest.RandomWithPrefix("deploy")
-	rollOutPartly(t, name)
+	rollOutPartly(t, name, progressing)
 	resource.Test(t, resource.TestCase{
 		ProtoV6ProviderFactories: providerFactories(),
 		Steps: []resource.TestStep{{
@@ -428,7 +435,7 @@ func TestAccManifestWaitAvailableReplicas(t *testing.T) {
 func TestAccManifestWaitAvailableReplicasTimesOut(t *testing.T) {
 	skipUnlessAcc(t)
 	name := acctest.RandomWithPrefix("deploy")
-	rollOutPartly(t, name)
+	rollOutPartly(t, name, progressing)
 	resource.Test(t, resource.TestCase{
 		ProtoV6ProviderFactories: providerFactories(),
 		CheckDestroy:             checkDeploymentGone(t, name),
@@ -441,13 +448,29 @@ func TestAccManifestWaitAvailableReplicasTimesOut(t *testing.T) {
 	})
 }
 
+func TestAccManifestWaitAvailableReplicasFailsEarly(t *testing.T) {
+	skipUnlessAcc(t)
+	name := acctest.RandomWithPrefix("deploy")
+	rollOutPartly(t, name, stalled)
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: providerFactories(),
+		CheckDestroy:             checkDeploymentGone(t, name),
+		Steps: []resource.TestStep{{
+			// Waiting for two pods would time out. A rollout past its
+			// progress deadline fails the wait first, well inside the timeout.
+			Config:      deploymentConfigWaiting(name, "1m", "{ available_replicas = 2 }", 3),
+			ExpectError: regexp.MustCompile(`object\s+failed:\s+Progress\s+deadline\s+exceeded`),
+		}},
+	})
+}
+
 // TestAccManifestWaitReadyOutlastsPartialRollout is the control for
 // TestAccManifestWaitAvailableReplicas: the same rollout never satisfies the
 // full wait.
 func TestAccManifestWaitReadyOutlastsPartialRollout(t *testing.T) {
 	skipUnlessAcc(t)
 	name := acctest.RandomWithPrefix("deploy")
-	rollOutPartly(t, name)
+	rollOutPartly(t, name, progressing)
 	resource.Test(t, resource.TestCase{
 		ProtoV6ProviderFactories: providerFactories(),
 		CheckDestroy:             checkDeploymentGone(t, name),

@@ -8,14 +8,13 @@ package kube
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
-	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8sschema "k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -23,7 +22,12 @@ import (
 	"sigs.k8s.io/cli-utils/pkg/kstatus/status"
 )
 
-const pollInterval = 2 * time.Second
+const (
+	pollInterval = 2 * time.Second
+	// revisionAnnotation is the revision the Deployment controller numbers each
+	// of a Deployment's ReplicaSets with.
+	revisionAnnotation = "deployment.kubernetes.io/revision"
+)
 
 var replicaSetsResource = k8sschema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "replicasets"}
 
@@ -89,16 +93,14 @@ func waitAvailable(ctx context.Context, deployments, replicaSets dynamic.Resourc
 		if err != nil {
 			return false, fmt.Errorf("listing ReplicaSets: %w", err)
 		}
-		listed := make([]listedReplicaSet, len(list.Items))
+		listed := make([]appsv1.ReplicaSet, len(list.Items))
 		for i, item := range list.Items {
-			if err := runtime.DefaultUnstructuredConverter.FromUnstructured(item.Object, &listed[i].ReplicaSet); err != nil {
+			if err := runtime.DefaultUnstructuredConverter.FromUnstructured(item.Object, &listed[i]); err != nil {
 				return false, fmt.Errorf("decoding ReplicaSet: %w", err)
 			}
-			listed[i].template, _, _ = unstructured.NestedMap(item.Object, "spec", "template")
 		}
-		template, _, _ := unstructured.NestedMap(u.Object, "spec", "template")
 		var done bool
-		done, progress = newRevisionProgress(&d, template, listed, n)
+		done, progress = newRevisionProgress(&d, listed, n)
 		return done, nil
 	})
 	if wait.Interrupted(err) && progress != "" {
@@ -107,33 +109,20 @@ func waitAvailable(ctx context.Context, deployments, replicaSets dynamic.Resourc
 	return err
 }
 
-// listedReplicaSet is a ReplicaSet with its pod template as the API server
-// returned it.
-type listedReplicaSet struct {
-	appsv1.ReplicaSet
-	template map[string]any
-}
-
 // newRevisionProgress reports whether n pods of d's new revision are
 // available, capped at d's replicas, with a description of the progress.
-// template is d's pod template as the API server returned it.
 //
-// It finds the new revision's ReplicaSet the way the Deployment controller does
-// (FindNewReplicaSet in k8s.io/kubernetes/pkg/controller/deployment/util): the
-// oldest ReplicaSet d controls whose pod template equals d's, ignoring the
-// pod-template-hash label, with ties broken by name. That package isn't meant
-// to be imported, so this copies the rule. The revision annotation can't stand
-// in for it: when a rollout returns to an earlier template, the controller
-// reuses that template's ReplicaSet and renumbers it, but sets d's annotation
-// only on a later sync, and a paused Deployment keeps the old ReplicaSet's
-// revision. In both cases the annotation names the outgoing ReplicaSet, whose
-// pods would count as new.
-//
-// The templates are compared as the API server returned them rather than as
-// decoded structs: decoding drops fields this client's types don't know, and
-// an apply that changes only such a field would otherwise match the outgoing
-// ReplicaSet too.
-func newRevisionProgress(d *appsv1.Deployment, template map[string]any, replicaSets []listedReplicaSet, n int64) (bool, string) {
+// It relies on two things the Deployment controller maintains rather than
+// working out the new ReplicaSet itself. The controller numbers the new
+// revision's ReplicaSet above all others before it reports the change
+// observed, renumbering a reused one when a rollout returns to an earlier
+// template, so the ReplicaSet d controls with the highest revision is the new
+// one. And status.updatedReplicas, which the controller writes together with
+// observedGeneration, counts the new ReplicaSet's pods: it is 0 while no new
+// ReplicaSet exists yet, such as during a Recreate rollout's scale-down or
+// while d is paused, when the highest revision is still the outgoing one.
+// Counting no more than updatedReplicas keeps those pods from counting as new.
+func newRevisionProgress(d *appsv1.Deployment, replicaSets []appsv1.ReplicaSet, n int64) (bool, string) {
 	if d.Status.ObservedGeneration < d.Generation {
 		return false, "the controller hasn't observed the change yet"
 	}
@@ -142,39 +131,21 @@ func newRevisionProgress(d *appsv1.Deployment, template map[string]any, replicaS
 		want = min(n, int64(*d.Spec.Replicas))
 	}
 	var newRS *appsv1.ReplicaSet
+	newest := int64(-1)
 	for i := range replicaSets {
-		rs := &replicaSets[i].ReplicaSet
-		if !metav1.IsControlledBy(rs, d) || !sameTemplate(replicaSets[i].template, template) {
+		rs := &replicaSets[i]
+		if !metav1.IsControlledBy(rs, d) {
 			continue
 		}
-		if newRS == nil || olderReplicaSet(rs, newRS) {
-			newRS = rs
+		if revision, err := strconv.ParseInt(rs.Annotations[revisionAnnotation], 10, 64); err == nil && revision > newest {
+			newRS, newest = rs, revision
 		}
 	}
 	var available int64
 	if newRS != nil {
-		available = int64(newRS.Status.AvailableReplicas)
+		available = min(int64(newRS.Status.AvailableReplicas), int64(d.Status.UpdatedReplicas))
 	}
 	return available >= want, fmt.Sprintf("%d of %d pods of the new revision available", available, want)
-}
-
-// olderReplicaSet reports whether a sorts before b in the controller's
-// ReplicaSetsByCreationTimestamp order: by creation time, then by name.
-func olderReplicaSet(a, b *appsv1.ReplicaSet) bool {
-	if a.CreationTimestamp.Equal(&b.CreationTimestamp) {
-		return a.Name < b.Name
-	}
-	return a.CreationTimestamp.Before(&b.CreationTimestamp)
-}
-
-// sameTemplate reports whether two pod templates are the same apart from the
-// pod-template-hash label the Deployment controller adds to its ReplicaSets,
-// as the controller's EqualIgnoreHash compares them.
-func sameTemplate(a, b map[string]any) bool {
-	a, b = runtime.DeepCopyJSON(a), runtime.DeepCopyJSON(b)
-	unstructured.RemoveNestedField(a, "metadata", "labels", appsv1.DefaultDeploymentUniqueLabelKey)
-	unstructured.RemoveNestedField(b, "metadata", "labels", appsv1.DefaultDeploymentUniqueLabelKey)
-	return equality.Semantic.DeepEqual(a, b)
 }
 
 // waitGone polls until the object no longer exists, and names the finalizers
