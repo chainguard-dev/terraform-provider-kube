@@ -425,6 +425,22 @@ func TestAccManifestWaitAvailableReplicas(t *testing.T) {
 	})
 }
 
+func TestAccManifestWaitAvailableReplicasTimesOut(t *testing.T) {
+	skipUnlessAcc(t)
+	name := acctest.RandomWithPrefix("deploy")
+	rollOutPartly(t, name)
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: providerFactories(),
+		CheckDestroy:             checkDeploymentGone(t, name),
+		Steps: []resource.TestStep{{
+			// One pod of the new revision is available, so waiting for two
+			// must not return.
+			Config:      deploymentConfigWaiting(name, "5s", "{ available_replicas = 2 }", 3),
+			ExpectError: regexp.MustCompile(`1 of 2 pods\s+of\s+the\s+new\s+revision\s+available`),
+		}},
+	})
+}
+
 // TestAccManifestWaitReadyOutlastsPartialRollout is the control for
 // TestAccManifestWaitAvailableReplicas: the same rollout never satisfies the
 // full wait.
@@ -486,6 +502,44 @@ resource "kube_manifest" "test" {
 				Steps: []resource.TestStep{{
 					Config:      tc.config,
 					PlanOnly:    true,
+					ExpectError: literal(tc.want),
+				}},
+			})
+		})
+	}
+}
+
+// TestAccManifestWaitRejectedOnceKnown sets wait from values only known after
+// apply: the plan can't check them, and the apply must reject them before the
+// object is created.
+func TestAccManifestWaitRejectedOnceKnown(t *testing.T) {
+	skipUnlessAcc(t)
+	for _, tc := range []struct {
+		name  string
+		input string
+		wait  string
+		want  string
+	}{
+		{"ready false", "false", "{ ready = terraform_data.value.output }", "ready must be true."},
+		{"no replicas", "0", "{ available_replicas = terraform_data.value.output }", "available_replicas must be at least 1."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			name := acctest.RandomWithPrefix("cm")
+			resource.Test(t, resource.TestCase{
+				ProtoV6ProviderFactories: providerFactories(),
+				CheckDestroy:             checkConfigMapGone(t, name),
+				Steps: []resource.TestStep{{
+					Config: providerConfig + fmt.Sprintf(`
+resource "terraform_data" "value" {
+  input = %[2]s
+}
+
+resource "kube_manifest" "test" {
+  cluster  = "test"
+  wait     = %[3]s
+  manifest = { apiVersion = "v1", kind = "ConfigMap", metadata = { name = %[1]q, namespace = "default" } }
+}
+`, name, tc.input, tc.wait),
 					ExpectError: literal(tc.want),
 				}},
 			})

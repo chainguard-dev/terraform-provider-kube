@@ -111,7 +111,7 @@ func waitAvailable(ctx context.Context, deployments, replicaSets dynamic.Resourc
 // It finds the new revision's ReplicaSet the way the Deployment controller
 // does (FindNewReplicaSet in k8s.io/kubernetes/pkg/controller/deployment/util):
 // the oldest ReplicaSet d controls whose pod template equals d's, ignoring the
-// pod-template-hash label. That package isn't meant to be imported, so this
+// pod-template-hash label, with ties broken by name. That package isn't meant to be imported, so this
 // copies the rule. The revision annotation can't stand in for it: when a
 // rollout returns to an earlier template, the controller reuses that
 // template's ReplicaSet and renumbers it, but sets d's annotation only on a
@@ -132,7 +132,7 @@ func newRevisionProgress(d *appsv1.Deployment, replicaSets []appsv1.ReplicaSet, 
 		if !metav1.IsControlledBy(rs, d) || !sameTemplate(&rs.Spec.Template, &d.Spec.Template) {
 			continue
 		}
-		if newRS == nil || rs.CreationTimestamp.Before(&newRS.CreationTimestamp) {
+		if newRS == nil || olderReplicaSet(rs, newRS) {
 			newRS = rs
 		}
 	}
@@ -141,6 +141,15 @@ func newRevisionProgress(d *appsv1.Deployment, replicaSets []appsv1.ReplicaSet, 
 		available = int64(newRS.Status.AvailableReplicas)
 	}
 	return available >= want, fmt.Sprintf("%d of %d pods of the new revision available", available, want)
+}
+
+// olderReplicaSet reports whether a sorts before b in the controller's
+// ReplicaSetsByCreationTimestamp order: by creation time, then by name.
+func olderReplicaSet(a, b *appsv1.ReplicaSet) bool {
+	if a.CreationTimestamp.Equal(&b.CreationTimestamp) {
+		return a.Name < b.Name
+	}
+	return a.CreationTimestamp.Before(&b.CreationTimestamp)
 }
 
 // sameTemplate reports whether two pod templates are the same apart from the

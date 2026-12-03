@@ -93,6 +93,17 @@ func TestNewRevisionProgress(t *testing.T) {
 		n:            2,
 		wantProgress: "1 of 2 pods of the new revision available",
 	}, {
+		name:       "a tie on creation time goes to the first name",
+		deployment: deployment("a", 3, 2),
+		replicaSets: func() []appsv1.ReplicaSet {
+			later, earlier := replicaSet("a", true, 0, 1), replicaSet("a", true, 0, 3)
+			later.Name, earlier.Name = "web-b", "web-a"
+			return []appsv1.ReplicaSet{later, earlier}
+		}(),
+		n:            3,
+		wantDone:     true,
+		wantProgress: "3 of 3 pods of the new revision available",
+	}, {
 		name:         "capped at the Deployment's replicas",
 		deployment:   deployment("a", 2, 2),
 		replicaSets:  []appsv1.ReplicaSet{replicaSet("a", true, 0, 2)},

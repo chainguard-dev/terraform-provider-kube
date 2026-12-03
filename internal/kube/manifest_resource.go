@@ -173,7 +173,8 @@ func (r *manifestResource) ValidateConfig(ctx context.Context, req resource.Vali
 		// not put the check off until then.
 		apiVersion, versionKnown := stringAt(config.Manifest, "apiVersion")
 		kind, kindKnown := stringAt(config.Manifest, "kind")
-		if !versionKnown || !kindKnown {
+		// A manifest without a kind fails its own checks.
+		if !versionKnown || !kindKnown || kind == "" {
 			return
 		}
 		if gv, _ := k8sschema.ParseGroupVersion(apiVersion); gv.Group != "apps" || kind != "Deployment" {
