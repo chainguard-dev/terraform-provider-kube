@@ -6,3 +6,6 @@ dist/
 *.tfstate
 *.tfstate.*
 .terraform.lock.hcl
+
+# Ignore federated GCP credentials.
+gha-creds-*.json
