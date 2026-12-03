@@ -39,6 +39,7 @@ import (
 	corev1apply "k8s.io/client-go/applyconfigurations/core/v1"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
+	appsv1client "k8s.io/client-go/kubernetes/typed/apps/v1"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 )
@@ -259,17 +260,22 @@ func TestAccManifestReplacesOnIdentityChange(t *testing.T) {
 }
 
 func deploymentConfig(name, timeout string) string {
+	return deploymentConfigWaiting(name, timeout, "{ ready = true }", 1)
+}
+
+// deploymentConfigWaiting is a Deployment with the given wait and replicas.
+func deploymentConfigWaiting(name, timeout, wait string, replicas int) string {
 	return providerConfig + fmt.Sprintf(`
 resource "kube_manifest" "test" {
-  cluster        = "test"
-  wait_for_ready = true
-  timeout        = %[2]q
+  cluster = "test"
+  wait    = %[3]s
+  timeout = %[2]q
   manifest = {
     apiVersion = "apps/v1"
     kind       = "Deployment"
     metadata   = { name = %[1]q, namespace = "default" }
     spec = {
-      replicas = 1
+      replicas = %[4]d
       selector = { matchLabels = { app = %[1]q } }
       template = {
         metadata = { labels = { app = %[1]q } }
@@ -278,7 +284,7 @@ resource "kube_manifest" "test" {
     }
   }
 }
-`, name, timeout)
+`, name, timeout, wait, replicas)
 }
 
 // rollOut plays the Deployment controller: it reports the named Deployment
@@ -351,6 +357,132 @@ func TestAccManifestWaitForReadyTimesOut(t *testing.T) {
 	})
 }
 
+// rollOutPartly plays the Deployment controller midway through a rollout of
+// the named Deployment: revision 1's ReplicaSet has 1 of 3 pods available,
+// so kstatus never computes the Deployment Current.
+func rollOutPartly(t *testing.T, name string) {
+	apps := clientset(t).AppsV1()
+	deployments, replicaSets := apps.Deployments("default"), apps.ReplicaSets("default")
+	var wg sync.WaitGroup
+	t.Cleanup(wg.Wait)
+	wg.Go(func() {
+		ctx := t.Context()
+		for ctx.Err() == nil {
+			if d, err := deployments.Get(ctx, name, metav1.GetOptions{}); err == nil && d.Status.ObservedGeneration != d.Generation {
+				// Errors, such as a conflict with the provider's apply, retry
+				// on the next tick.
+				_ = startRevision(ctx, apps.Deployments("default"), replicaSets, d)
+			}
+			select {
+			case <-ctx.Done():
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+	})
+}
+
+// startRevision numbers d revision 1, creates its ReplicaSet with one
+// available pod, and reports the rollout under way.
+func startRevision(ctx context.Context, deployments appsv1client.DeploymentInterface, replicaSets appsv1client.ReplicaSetInterface, d *appsv1.Deployment) error {
+	metav1.SetMetaDataAnnotation(&d.ObjectMeta, revisionAnnotation, "1")
+	d, err := deployments.Update(ctx, d, metav1.UpdateOptions{})
+	if err != nil {
+		return err
+	}
+	rs := &appsv1.ReplicaSet{
+		Name:            d.Name + "-1",
+		Namespace:       d.Namespace,
+		Labels:          d.Spec.Template.Labels,
+		Annotations:     map[string]string{revisionAnnotation: "1"},
+		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(d, appsv1.SchemeGroupVersion.WithKind("Deployment"))},
+		Spec:            appsv1.ReplicaSetSpec{Replicas: d.Spec.Replicas, Selector: d.Spec.Selector, Template: d.Spec.Template},
+	}
+	if rs, err = replicaSets.Create(ctx, rs, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
+		return err
+	} else if err == nil {
+		rs.Status = appsv1.ReplicaSetStatus{Replicas: 3, ReadyReplicas: 1, AvailableReplicas: 1, ObservedGeneration: rs.Generation}
+		if _, err := replicaSets.UpdateStatus(ctx, rs, metav1.UpdateOptions{}); err != nil {
+			return err
+		}
+	}
+	d.Status = appsv1.DeploymentStatus{
+		ObservedGeneration: d.Generation,
+		Replicas:           3,
+		UpdatedReplicas:    3,
+		ReadyReplicas:      1,
+		AvailableReplicas:  1,
+		Conditions: []appsv1.DeploymentCondition{
+			{Type: appsv1.DeploymentProgressing, Status: corev1.ConditionTrue, Reason: "ReplicaSetUpdated"},
+		},
+	}
+	_, err = deployments.UpdateStatus(ctx, d, metav1.UpdateOptions{})
+	return err
+}
+
+func TestAccManifestWaitAvailableReplicas(t *testing.T) {
+	skipUnlessAcc(t)
+	name := acctest.RandomWithPrefix("deploy")
+	rollOutPartly(t, name)
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: providerFactories(),
+		Steps: []resource.TestStep{{
+			Config: deploymentConfigWaiting(name, "1m", "{ available_replicas = 1 }", 3),
+		}},
+	})
+}
+
+// TestAccManifestWaitReadyOutlastsPartialRollout is the control for
+// TestAccManifestWaitAvailableReplicas: the same rollout never satisfies the
+// full wait.
+func TestAccManifestWaitReadyOutlastsPartialRollout(t *testing.T) {
+	skipUnlessAcc(t)
+	name := acctest.RandomWithPrefix("deploy")
+	rollOutPartly(t, name)
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: providerFactories(),
+		CheckDestroy:             checkDeploymentGone(t, name),
+		Steps: []resource.TestStep{{
+			Config:      deploymentConfigWaiting(name, "10s", "{ ready = true }", 3),
+			ExpectError: literal("waiting for apps/v1/Deployment/default/" + name),
+		}},
+	})
+}
+
+func TestAccManifestWaitRejected(t *testing.T) {
+	skipUnlessAcc(t)
+	configMap := func(wait string) string {
+		return providerConfig + fmt.Sprintf(`
+resource "kube_manifest" "test" {
+  cluster  = "test"
+  wait     = %s
+  manifest = { apiVersion = "v1", kind = "ConfigMap", metadata = { name = "never", namespace = "default" } }
+}
+`, wait)
+	}
+	for _, tc := range []struct {
+		name   string
+		config string
+		want   string
+	}{
+		{"both set", deploymentConfigWaiting("never", "1m", "{ ready = true, available_replicas = 1 }", 1), "Set exactly one of ready and available_replicas."},
+		{"neither set", deploymentConfigWaiting("never", "1m", "{}", 1), "Set exactly one of ready and available_replicas."},
+		{"ready false", deploymentConfigWaiting("never", "1m", "{ ready = false }", 1), "ready must be true."},
+		{"no replicas", deploymentConfigWaiting("never", "1m", "{ available_replicas = 0 }", 1), "available_replicas must be at least 1."},
+		{"not a Deployment", configMap("{ available_replicas = 1 }"), "available_replicas only applies to Deployments"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resource.Test(t, resource.TestCase{
+				ProtoV6ProviderFactories: providerFactories(),
+				Steps: []resource.TestStep{{
+					Config:      tc.config,
+					PlanOnly:    true,
+					ExpectError: literal(tc.want),
+				}},
+			})
+		})
+	}
+}
+
 func checkDeploymentGone(t *testing.T, name string) resource.TestCheckFunc {
 	return func(*terraform.State) error {
 		_, err := clientset(t).AppsV1().Deployments("default").Get(t.Context(), name, metav1.GetOptions{})
@@ -419,8 +551,8 @@ func TestAccManifestCustomResourceWithItsDefinition(t *testing.T) {
 		Steps: []resource.TestStep{{
 			Config: providerConfig + fmt.Sprintf(`
 resource "kube_manifest" "crd" {
-  cluster        = "test"
-  wait_for_ready = true
+  cluster = "test"
+  wait    = { ready = true }
   manifest = {
     apiVersion = "apiextensions.k8s.io/v1"
     kind       = "CustomResourceDefinition"

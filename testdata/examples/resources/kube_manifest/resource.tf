@@ -11,11 +11,13 @@ resource "kube_manifest" "config" {
   }
 }
 
-# Wait for a Deployment to roll out after each apply.
+# Wait for one pod of a Deployment's new revision to be available after each
+# apply, and leave the rest of the rollout running. wait = { ready = true }
+# waits for the whole rollout instead.
 resource "kube_manifest" "web" {
-  cluster        = "us-central1"
-  wait_for_ready = true
-  timeout        = "5m"
+  cluster = "us-central1"
+  wait    = { available_replicas = 1 }
+  timeout = "5m"
   manifest = {
     apiVersion = "apps/v1"
     kind       = "Deployment"

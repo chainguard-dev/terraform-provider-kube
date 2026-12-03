@@ -26,11 +26,13 @@ resource "kube_manifest" "config" {
   }
 }
 
-# Wait for a Deployment to roll out after each apply.
+# Wait for one pod of a Deployment's new revision to be available after each
+# apply, and leave the rest of the rollout running. wait = { ready = true }
+# waits for the whole rollout instead.
 resource "kube_manifest" "web" {
-  cluster        = "us-central1"
-  wait_for_ready = true
-  timeout        = "5m"
+  cluster = "us-central1"
+  wait    = { available_replicas = 1 }
+  timeout = "5m"
   manifest = {
     apiVersion = "apps/v1"
     kind       = "Deployment"
@@ -60,11 +62,19 @@ resource "kube_manifest" "web" {
 - `default_namespace` (String) Namespace for a namespaced object whose manifest sets none, as kubectl's --namespace does, such as a Helm release's namespace for charts that don't template it. Ignored for cluster-scoped objects. When unset, such objects go to "default".
 - `force_conflicts` (Boolean) Take over fields another field manager owns with a different value. When false, such a conflict fails the plan and the apply instead. Defaults to true.
 - `timeout` (String) How long to wait for readiness and for deletion to finish, as a Go duration. Defaults to "10m".
-- `wait_for_ready` (Boolean) Wait after each apply until the object reports ready (kstatus Current). Defaults to false.
+- `wait` (Attributes) What to wait for after each apply, up to timeout. Set exactly one of its attributes. Without it, the apply doesn't wait. (see [below for nested schema](#nestedatt--wait))
 
 ### Read-Only
 
 - `id` (String) cluster/apiVersion/kind/namespace/name of the object.
+
+<a id="nestedatt--wait"></a>
+### Nested Schema for `wait`
+
+Optional:
+
+- `available_replicas` (Number) Deployments only: wait until this many pods of the new revision are available, or as many as the Deployment has replicas when that is fewer. The rollout carries on after the apply. Needs list permission on the namespace's ReplicaSets.
+- `ready` (Boolean) Wait until the object reports ready (kstatus Current), which for a Deployment means every pod of the new revision is ready. Must be true when set.
 
 ## Import
 
