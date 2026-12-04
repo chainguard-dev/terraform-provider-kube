@@ -104,27 +104,19 @@ func TestNewRevisionProgress(t *testing.T) {
 	}
 }
 
-func TestStaleDeadline(t *testing.T) {
-	object := func(apiVersion, kind string, status map[string]any) *unstructured.Unstructured {
-		u := &unstructured.Unstructured{Object: map[string]any{"apiVersion": apiVersion, "kind": kind}}
-		if status != nil {
-			u.Object["status"] = status
-		}
-		return u
-	}
+func TestFailedIsFinal(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		object *unstructured.Unstructured
-		want   bool
+		apiVersion, kind string
+		want             bool
 	}{
-		{"Deployment without pods of the new revision", object("apps/v1", "Deployment", map[string]any{"updatedReplicas": int64(0)}), true},
-		{"Deployment without an updated count", object("apps/v1", "Deployment", map[string]any{}), true},
-		{"Deployment with pods of the new revision", object("apps/v1", "Deployment", map[string]any{"updatedReplicas": int64(2)}), false},
-		{"another kind", object("batch/v1", "Job", nil), false},
+		{"apps/v1", "Deployment", false},
+		{"apps/v1", "StatefulSet", true},
+		{"batch/v1", "Job", true},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := staleDeadline(tc.object); got != tc.want {
-				t.Errorf("staleDeadline: got = %t, want = %t", got, tc.want)
+		t.Run(tc.kind, func(t *testing.T) {
+			u := &unstructured.Unstructured{Object: map[string]any{"apiVersion": tc.apiVersion, "kind": tc.kind}}
+			if got := failedIsFinal(u); got != tc.want {
+				t.Errorf("failedIsFinal(%s): got = %t, want = %t", tc.kind, got, tc.want)
 			}
 		})
 	}

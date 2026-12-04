@@ -33,8 +33,7 @@ const (
 var replicaSetsResource = k8sschema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "replicasets"}
 
 // waitReady polls the object until kstatus computes it Current, and fails
-// early when kstatus computes it Failed, unless the failure is a stale
-// progress deadline.
+// early when kstatus computes it Failed and that is final.
 func waitReady(ctx context.Context, ri dynamic.ResourceInterface, name string, timeout time.Duration) error {
 	var last *status.Result
 	err := wait.PollUntilContextTimeout(ctx, pollInterval, timeout, true, func(ctx context.Context) (bool, error) {
@@ -50,7 +49,7 @@ func waitReady(ctx context.Context, ri dynamic.ResourceInterface, name string, t
 		switch {
 		case res.Status == status.CurrentStatus:
 			return true, nil
-		case res.Status == status.FailedStatus && !staleDeadline(u):
+		case res.Status == status.FailedStatus && failedIsFinal(u):
 			return false, fmt.Errorf("object failed: %s", res.Message)
 		default:
 			return false, nil
@@ -65,7 +64,7 @@ func waitReady(ctx context.Context, ri dynamic.ResourceInterface, name string, t
 // waitAvailable polls a Deployment until n pods of its new revision are
 // available, or as many as it has replicas when that is fewer. A full rollout
 // counts as done, and a rollout kstatus computes Failed, such as one past its
-// progress deadline, fails early unless the deadline is stale.
+// progress deadline, fails early when that is final.
 func waitAvailable(ctx context.Context, deployments, replicaSets dynamic.ResourceInterface, name string, n int64, timeout time.Duration) error {
 	var progress string
 	err := wait.PollUntilContextTimeout(ctx, pollInterval, timeout, true, func(ctx context.Context) (bool, error) {
@@ -80,7 +79,7 @@ func waitAvailable(ctx context.Context, deployments, replicaSets dynamic.Resourc
 		switch {
 		case res.Status == status.CurrentStatus:
 			return true, nil
-		case res.Status == status.FailedStatus && !staleDeadline(u):
+		case res.Status == status.FailedStatus && failedIsFinal(u):
 			return false, fmt.Errorf("object failed: %s", res.Message)
 		}
 		var d appsv1.Deployment
@@ -150,21 +149,17 @@ func newRevisionProgress(d *appsv1.Deployment, replicaSets []appsv1.ReplicaSet, 
 	return available >= want, fmt.Sprintf("%d of %d pods of the new revision available", available, want)
 }
 
-// staleDeadline reports whether a Failed status may describe the rollout
-// before this one: a Deployment with no pods of the new revision yet. A
-// Recreate rollout first scales the old ReplicaSet down and reports the
-// change observed before it creates the new one, and until then it keeps the
-// Progressing condition the previous rollout left, which may be past its
-// deadline. The controller replaces that condition when it creates the new
-// ReplicaSet, before the ReplicaSet has pods, so once updatedReplicas is above
-// 0 a deadline failure is the current rollout's. A rollout that never gets a
-// pod of its new revision therefore runs until the timeout.
-func staleDeadline(u *unstructured.Unstructured) bool {
-	if u.GroupVersionKind().GroupKind() != (k8sschema.GroupKind{Group: "apps", Kind: "Deployment"}) {
-		return false
-	}
-	updated, _, _ := unstructured.NestedInt64(u.Object, "status", "updatedReplicas")
-	return updated == 0
+// failedIsFinal reports whether kstatus computing u Failed ends the wait. For
+// a Deployment it never does: kstatus computes a Deployment Failed from its
+// Progressing condition, which says nothing about which rollout it describes.
+// The controller leaves the previous rollout's condition in place until a
+// later sync replaces it, and the change can be observed before then, such
+// as during a Recreate rollout's scale-down or on a revert that reuses a
+// ReplicaSet, so a past deadline may not be this rollout's. A Deployment's
+// wait runs until it is done or times out instead, which with the defaults
+// (a 600s progress deadline and a 10m timeout) is no later.
+func failedIsFinal(u *unstructured.Unstructured) bool {
+	return u.GroupVersionKind().GroupKind() != (k8sschema.GroupKind{Group: "apps", Kind: "Deployment"})
 }
 
 // waitGone polls until the object no longer exists, and names the finalizers
