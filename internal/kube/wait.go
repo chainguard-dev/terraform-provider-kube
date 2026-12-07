@@ -63,8 +63,8 @@ func waitReady(ctx context.Context, ri dynamic.ResourceInterface, name string, t
 
 // waitAvailable polls a Deployment until n pods of its new revision are
 // available, or as many as it has replicas when that is fewer. A full rollout
-// counts as done. Like any Deployment's wait, it doesn't fail early: see
-// failedIsFinal.
+// counts as done. It only waits on Deployments, whose Failed never ends the
+// wait (see failedIsFinal).
 func waitAvailable(ctx context.Context, deployments, replicaSets dynamic.ResourceInterface, name string, n int64, timeout time.Duration) error {
 	var progress string
 	err := wait.PollUntilContextTimeout(ctx, pollInterval, timeout, true, func(ctx context.Context) (bool, error) {
