@@ -63,8 +63,8 @@ func waitReady(ctx context.Context, ri dynamic.ResourceInterface, name string, t
 
 // waitAvailable polls a Deployment until n pods of its new revision are
 // available, or as many as it has replicas when that is fewer. A full rollout
-// counts as done, and a rollout kstatus computes Failed, such as one past its
-// progress deadline, fails early when that is final.
+// counts as done. Like any Deployment's wait, it doesn't fail early: see
+// failedIsFinal.
 func waitAvailable(ctx context.Context, deployments, replicaSets dynamic.ResourceInterface, name string, n int64, timeout time.Duration) error {
 	var progress string
 	err := wait.PollUntilContextTimeout(ctx, pollInterval, timeout, true, func(ctx context.Context) (bool, error) {
@@ -76,11 +76,8 @@ func waitAvailable(ctx context.Context, deployments, replicaSets dynamic.Resourc
 		if err != nil {
 			return false, err
 		}
-		switch {
-		case res.Status == status.CurrentStatus:
+		if res.Status == status.CurrentStatus {
 			return true, nil
-		case res.Status == status.FailedStatus && failedIsFinal(u):
-			return false, fmt.Errorf("object failed: %s", res.Message)
 		}
 		var d appsv1.Deployment
 		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(u.Object, &d); err != nil {
