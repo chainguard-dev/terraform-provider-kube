@@ -11,6 +11,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 )
 
@@ -98,6 +99,24 @@ func TestNewRevisionProgress(t *testing.T) {
 			done, progress := newRevisionProgress(tc.deployment, tc.replicaSets, tc.n)
 			if done != tc.wantDone || progress != tc.wantProgress {
 				t.Errorf("newRevisionProgress: got = (%t, %q), want = (%t, %q)", done, progress, tc.wantDone, tc.wantProgress)
+			}
+		})
+	}
+}
+
+func TestFailedIsFinal(t *testing.T) {
+	for _, tc := range []struct {
+		apiVersion, kind string
+		want             bool
+	}{
+		{"apps/v1", "Deployment", false},
+		{"apps/v1", "StatefulSet", true},
+		{"batch/v1", "Job", true},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			u := &unstructured.Unstructured{Object: map[string]any{"apiVersion": tc.apiVersion, "kind": tc.kind}}
+			if got := failedIsFinal(u); got != tc.want {
+				t.Errorf("failedIsFinal(%s): got = %t, want = %t", tc.kind, got, tc.want)
 			}
 		})
 	}

@@ -448,20 +448,33 @@ func TestAccManifestWaitAvailableReplicasTimesOut(t *testing.T) {
 	})
 }
 
-func TestAccManifestWaitAvailableReplicasFailsEarly(t *testing.T) {
+// TestAccManifestWaitOutlastsProgressDeadline pins that a Deployment past its
+// progress deadline doesn't end either wait early: the deadline may be the
+// previous rollout's, so the wait runs until its timeout, whose error says
+// what it was waiting for.
+func TestAccManifestWaitOutlastsProgressDeadline(t *testing.T) {
 	skipUnlessAcc(t)
-	name := acctest.RandomWithPrefix("deploy")
-	rollOutPartly(t, name, stalled)
-	resource.Test(t, resource.TestCase{
-		ProtoV6ProviderFactories: providerFactories(),
-		CheckDestroy:             checkDeploymentGone(t, name),
-		Steps: []resource.TestStep{{
-			// Waiting for two pods would time out. A rollout past its
-			// progress deadline fails the wait first, well inside the timeout.
-			Config:      deploymentConfigWaiting(name, "1m", "{ available_replicas = 2 }", 3),
-			ExpectError: regexp.MustCompile(`object\s+failed:\s+Progress\s+deadline\s+exceeded`),
-		}},
-	})
+	for _, tc := range []struct {
+		name string
+		wait string
+		want *regexp.Regexp
+	}{
+		{"ready", "{ ready = true }", regexp.MustCompile(`last\s+status\s+Failed:\s+Progress\s+deadline\s+exceeded`)},
+		{"available replicas", "{ available_replicas = 2 }", regexp.MustCompile(`1 of 2 pods\s+of\s+the\s+new\s+revision\s+available`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			name := acctest.RandomWithPrefix("deploy")
+			rollOutPartly(t, name, stalled)
+			resource.Test(t, resource.TestCase{
+				ProtoV6ProviderFactories: providerFactories(),
+				CheckDestroy:             checkDeploymentGone(t, name),
+				Steps: []resource.TestStep{{
+					Config:      deploymentConfigWaiting(name, "5s", tc.wait, 3),
+					ExpectError: tc.want,
+				}},
+			})
+		})
+	}
 }
 
 // TestAccManifestWaitReadyOutlastsPartialRollout is the control for
