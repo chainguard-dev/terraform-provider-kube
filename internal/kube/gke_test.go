@@ -32,22 +32,70 @@ func TestConnectGKE(t *testing.T) {
 	accessToken := acctest.RandomWithPrefix("token")
 	spec := clusterSpec{typ: "gke", project: "p", location: "us-central1", name: acctest.RandomWithPrefix("c")}
 
+	masterAuth := map[string]any{"clusterCaCertificate": base64.StdEncoding.EncodeToString(ca)}
+	dnsEndpoint := func(allowExternalTraffic bool) map[string]any {
+		return map[string]any{"dnsEndpointConfig": map[string]any{
+			"endpoint":             "gke-0123-456.us-central1.gke.goog",
+			"allowExternalTraffic": allowExternalTraffic,
+		}}
+	}
+
 	tests := []struct {
-		name     string
-		status   int
-		cluster  map[string]any
-		wantHost string
-		wantErr  string
+		name        string
+		dnsEndpoint bool
+		status      int
+		cluster     map[string]any
+		wantHost    string
+		// wantCA is the CA the client trusts, nil for the system roots.
+		wantCA  []byte
+		wantErr string
 		// wantNotReady marks a cluster the plan-time dry run may skip.
 		wantNotReady bool
 	}{{
 		name:   "running cluster",
 		status: http.StatusOK,
 		cluster: map[string]any{
-			"endpoint":   "203.0.113.10",
-			"masterAuth": map[string]any{"clusterCaCertificate": base64.StdEncoding.EncodeToString(ca)},
+			"endpoint":                    "203.0.113.10",
+			"masterAuth":                  masterAuth,
+			"controlPlaneEndpointsConfig": dnsEndpoint(true),
 		},
 		wantHost: "https://203.0.113.10",
+		wantCA:   ca,
+	}, {
+		name:        "dns endpoint",
+		dnsEndpoint: true,
+		status:      http.StatusOK,
+		cluster: map[string]any{
+			"endpoint":                    "203.0.113.10",
+			"masterAuth":                  masterAuth,
+			"controlPlaneEndpointsConfig": dnsEndpoint(true),
+		},
+		wantHost: "https://gke-0123-456.us-central1.gke.goog",
+	}, {
+		name:        "dns endpoint closed to external traffic",
+		dnsEndpoint: true,
+		status:      http.StatusOK,
+		cluster: map[string]any{
+			"endpoint":                    "203.0.113.10",
+			"masterAuth":                  masterAuth,
+			"controlPlaneEndpointsConfig": dnsEndpoint(false),
+		},
+		wantErr: "DNS endpoint gke-0123-456.us-central1.gke.goog doesn't allow external traffic",
+	}, {
+		name:        "dns endpoint without an ip endpoint",
+		dnsEndpoint: true,
+		status:      http.StatusOK,
+		cluster: map[string]any{
+			"controlPlaneEndpointsConfig": dnsEndpoint(true),
+		},
+		wantHost: "https://gke-0123-456.us-central1.gke.goog",
+	}, {
+		name:         "dns endpoint of a cluster still being created",
+		dnsEndpoint:  true,
+		status:       http.StatusOK,
+		cluster:      map[string]any{"status": "PROVISIONING"},
+		wantErr:      "cluster has no DNS endpoint yet",
+		wantNotReady: true,
 	}, {
 		name:         "cluster still being created",
 		status:       http.StatusOK,
@@ -83,6 +131,8 @@ func TestConnectGKE(t *testing.T) {
 			t.Cleanup(srv.Close)
 			t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", writeServiceAccountKey(t, srv.URL+"/token"))
 
+			spec := spec
+			spec.dnsEndpoint = tc.dnsEndpoint
 			cfg, err := connectGKE(t.Context(), spec, option.WithEndpoint(srv.URL+"/"))
 			if tc.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
@@ -99,7 +149,7 @@ func TestConnectGKE(t *testing.T) {
 			if got := cfg.Host; got != tc.wantHost {
 				t.Errorf("host: got = %q, want = %q", got, tc.wantHost)
 			}
-			if got, want := string(cfg.CAData), string(ca); got != want {
+			if got, want := string(cfg.CAData), string(tc.wantCA); got != want {
 				t.Errorf("CA: got = %q, want = %q", got, want)
 			}
 

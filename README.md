@@ -29,8 +29,10 @@ provider "kube" {
 }
 ```
 
-- `gke` clusters are looked up through the GKE API and authenticated with the ambient Google credentials.
+- `gke` clusters are looked up through the GKE API and authenticated with the ambient Google credentials. They're reached through their IP endpoint unless `dns_endpoint = true`.
 - `eks` clusters are looked up with `DescribeCluster` and authenticated with the IAM token `aws eks get-token` issues, from the ambient AWS credentials.
+
+`dns_endpoint = true` connects to a `gke` cluster through its DNS endpoint (`*.gke.goog`), which checks `container.clusters.connect` on the caller's Google identity, so the cluster's public IP endpoint can be closed. The DNS endpoint must allow external traffic (`control_plane_endpoints_config.dns_endpoint_config.allow_external_traffic` on the cluster). If it doesn't, connecting fails and says so. The DNS endpoint serves a publicly trusted Google certificate, which is verified against the system roots rather than the cluster CA.
 
 A cluster is looked up when a resource first uses it, so every value in the map can be known at plan time, even before the cluster exists. Create clusters in a separate configuration that is applied first: values only known after apply are refused.
 
