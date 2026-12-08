@@ -50,4 +50,5 @@ Required:
 
 Optional:
 
+- `dns_endpoint` (Boolean) Connect to a gke cluster through its DNS endpoint, which checks the caller's container.clusters.connect permission, rather than its IP endpoint. The DNS endpoint must allow external traffic. Not set for eks.
 - `project` (String) GCP project of a gke cluster. Not set for eks.

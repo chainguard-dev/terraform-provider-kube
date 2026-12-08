@@ -34,10 +34,11 @@ type providerModel struct {
 }
 
 type clusterModel struct {
-	Type     types.String `tfsdk:"type"`
-	Project  types.String `tfsdk:"project"`
-	Location types.String `tfsdk:"location"`
-	Name     types.String `tfsdk:"name"`
+	Type        types.String `tfsdk:"type"`
+	Project     types.String `tfsdk:"project"`
+	Location    types.String `tfsdk:"location"`
+	Name        types.String `tfsdk:"name"`
+	DNSEndpoint types.Bool   `tfsdk:"dns_endpoint"`
 }
 
 func (p *kubeProvider) Metadata(_ context.Context, _ provider.MetadataRequest, resp *provider.MetadataResponse) {
@@ -60,6 +61,11 @@ func (p *kubeProvider) Schema(_ context.Context, _ provider.SchemaRequest, resp 
 						"project":  schema.StringAttribute{Description: "GCP project of a gke cluster. Not set for eks.", Optional: true},
 						"location": schema.StringAttribute{Description: "Region or zone of a gke cluster, or AWS region of an eks cluster.", Required: true},
 						"name":     schema.StringAttribute{Description: "Cluster name.", Required: true},
+						"dns_endpoint": schema.BoolAttribute{
+							Description: "Connect to a gke cluster through its DNS endpoint, which checks the caller's container.clusters.connect permission, " +
+								"rather than its IP endpoint. The DNS endpoint must allow external traffic. Not set for eks.",
+							Optional: true,
+						},
 					},
 				},
 			},
@@ -76,7 +82,7 @@ func (p *kubeProvider) Configure(ctx context.Context, req provider.ConfigureRequ
 
 	specs := make(map[string]clusterSpec, len(cfg.Clusters))
 	for key, c := range cfg.Clusters {
-		if c.Type.IsUnknown() || c.Project.IsUnknown() || c.Location.IsUnknown() || c.Name.IsUnknown() {
+		if c.Type.IsUnknown() || c.Project.IsUnknown() || c.Location.IsUnknown() || c.Name.IsUnknown() || c.DNSEndpoint.IsUnknown() {
 			resp.Diagnostics.AddError("Unknown cluster configuration",
 				"Cluster "+key+" has a value that is only known after apply. Create clusters in a separate configuration that is applied first.")
 			continue
@@ -112,10 +118,11 @@ func (p *kubeProvider) Functions(context.Context) []func() function.Function {
 // clusterSpecFor checks that c sets the fields its type needs.
 func clusterSpecFor(c clusterModel) (clusterSpec, error) {
 	spec := clusterSpec{
-		typ:      c.Type.ValueString(),
-		project:  c.Project.ValueString(),
-		location: c.Location.ValueString(),
-		name:     c.Name.ValueString(),
+		typ:         c.Type.ValueString(),
+		project:     c.Project.ValueString(),
+		location:    c.Location.ValueString(),
+		name:        c.Name.ValueString(),
+		dnsEndpoint: c.DNSEndpoint.ValueBool(),
 	}
 	switch spec.typ {
 	case "gke":
@@ -125,6 +132,9 @@ func clusterSpecFor(c clusterModel) (clusterSpec, error) {
 	case "eks":
 		if !c.Project.IsNull() {
 			return clusterSpec{}, errors.New(`type "eks" takes no project, its account comes from the AWS credentials`)
+		}
+		if !c.DNSEndpoint.IsNull() {
+			return clusterSpec{}, errors.New(`type "eks" takes no dns_endpoint, it's a gke setting`)
 		}
 	default:
 		return clusterSpec{}, fmt.Errorf(`unsupported type %q, want "gke" or "eks"`, spec.typ)

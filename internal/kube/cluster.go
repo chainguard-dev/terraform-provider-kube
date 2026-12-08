@@ -32,6 +32,9 @@ type clusterSpec struct {
 	project  string
 	location string
 	name     string
+	// dnsEndpoint connects a gke cluster through its DNS endpoint rather than
+	// its IP endpoint.
+	dnsEndpoint bool
 }
 
 // String names the cluster the way its cloud does.
@@ -142,8 +145,9 @@ func connectCluster(ctx context.Context, spec clusterSpec) (*rest.Config, error)
 }
 
 // connectGKE looks up the cluster's endpoint and CA and authenticates with the
-// ambient Google credentials, which GKE accepts as bearer tokens. opts reach
-// only the GKE API client, so tests can point it at a fake.
+// ambient Google credentials, which GKE accepts as bearer tokens on its IP and
+// DNS endpoints alike. opts reach only the GKE API client, so tests can point
+// it at a fake.
 func connectGKE(ctx context.Context, spec clusterSpec, opts ...option.ClientOption) (*rest.Config, error) {
 	// The token source outlives this call: rest clients use it for every
 	// request, long after the provider's configure context is gone.
@@ -165,16 +169,13 @@ func connectGKE(ctx context.Context, spec clusterSpec, opts ...option.ClientOpti
 	if err != nil {
 		return nil, fmt.Errorf("describing cluster: %w", err)
 	}
-	if cluster.Endpoint == "" || cluster.MasterAuth == nil {
-		return nil, fmt.Errorf("%w: cluster has no endpoint yet", errClusterNotReady)
-	}
-	ca, err := base64.StdEncoding.DecodeString(cluster.MasterAuth.ClusterCaCertificate)
+	host, ca, err := gkeEndpoint(cluster, spec.dnsEndpoint)
 	if err != nil {
-		return nil, fmt.Errorf("decoding cluster CA: %w", err)
+		return nil, err
 	}
 
 	return &rest.Config{
-		Host:   "https://" + cluster.Endpoint,
+		Host:   "https://" + host,
 		CAData: ca,
 		WrapTransport: func(rt http.RoundTripper) http.RoundTripper {
 			return &oauth2.Transport{Source: ts, Base: rt}
@@ -182,4 +183,36 @@ func connectGKE(ctx context.Context, spec clusterSpec, opts ...option.ClientOpti
 		QPS:   50,
 		Burst: 100,
 	}, nil
+}
+
+// gkeEndpoint returns the cluster's endpoint to connect to and the CA to
+// verify it with, nil for the system roots.
+func gkeEndpoint(cluster *container.Cluster, dnsEndpoint bool) (string, []byte, error) {
+	if dnsEndpoint {
+		var dns *container.DNSEndpointConfig
+		if cluster.ControlPlaneEndpointsConfig != nil {
+			dns = cluster.ControlPlaneEndpointsConfig.DnsEndpointConfig
+		}
+		// Every cluster has a DNS endpoint once it's created, so one without
+		// is still being created.
+		if dns == nil || dns.Endpoint == "" {
+			return "", nil, fmt.Errorf("%w: cluster has no DNS endpoint yet", errClusterNotReady)
+		}
+		if !dns.AllowExternalTraffic {
+			return "", nil, fmt.Errorf("cluster's DNS endpoint %s doesn't allow external traffic, "+
+				"set control_plane_endpoints_config.dns_endpoint_config.allow_external_traffic on the cluster", dns.Endpoint)
+		}
+		// The DNS endpoint serves a publicly trusted Google certificate rather
+		// than one the cluster CA signed, so it's verified with the system roots.
+		return dns.Endpoint, nil, nil
+	}
+
+	if cluster.Endpoint == "" || cluster.MasterAuth == nil {
+		return "", nil, fmt.Errorf("%w: cluster has no endpoint yet", errClusterNotReady)
+	}
+	ca, err := base64.StdEncoding.DecodeString(cluster.MasterAuth.ClusterCaCertificate)
+	if err != nil {
+		return "", nil, fmt.Errorf("decoding cluster CA: %w", err)
+	}
+	return cluster.Endpoint, ca, nil
 }
