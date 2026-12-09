@@ -30,6 +30,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -53,6 +54,9 @@ import (
 // testConfig reaches the envtest API server. It is nil unless TF_ACC is set.
 var testConfig *rest.Config
 
+// testEnv is the running envtest control plane, for adding users.
+var testEnv *envtest.Environment
+
 func TestMain(m *testing.M) {
 	if os.Getenv(resource.EnvTfAcc) == "" {
 		os.Exit(m.Run())
@@ -67,6 +71,7 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 	testConfig = cfg
+	testEnv = env
 	code := m.Run()
 	if err := env.Stop(); err != nil {
 		fmt.Fprintf(os.Stderr, "stopping envtest: %v\n", err)
@@ -808,7 +813,7 @@ func TestAccManifestDryRunRunsAdmission(t *testing.T) {
 	skipUnlessAcc(t)
 	name := acctest.RandomWithPrefix("cm")
 	label := acctest.RandomWithPrefix("deny")
-	denyLabel(t, label)
+	denyLabel(t, label, "")
 	resource.Test(t, resource.TestCase{
 		ProtoV6ProviderFactories: providerFactories(),
 		CheckDestroy:             checkConfigMapGone(t, name),
@@ -830,14 +835,22 @@ resource "kube_manifest" "test" {
 }
 
 // denyLabel installs a ValidatingAdmissionPolicy that rejects ConfigMaps
-// carrying label, and waits until the API server enforces it.
-func denyLabel(t *testing.T, label string) {
+// carrying label, with reason if it isn't empty, and waits until the API
+// server enforces it.
+func denyLabel(t *testing.T, label, reason string) {
 	t.Helper()
 	dyn, err := dynamic.NewForConfig(testConfig)
 	if err != nil {
 		t.Fatalf("building dynamic client: %v", err)
 	}
 	policies := dyn.Resource(schema.GroupVersionResource{Group: "admissionregistration.k8s.io", Version: "v1", Resource: "validatingadmissionpolicies"})
+	validation := map[string]any{
+		"expression": fmt.Sprintf("!has(object.metadata.labels) || !(%q in object.metadata.labels)", label),
+		"message":    "denied by " + label,
+	}
+	if reason != "" {
+		validation["reason"] = reason
+	}
 	bindings := dyn.Resource(schema.GroupVersionResource{Group: "admissionregistration.k8s.io", Version: "v1", Resource: "validatingadmissionpolicybindings"})
 	policy := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "admissionregistration.k8s.io/v1",
@@ -848,10 +861,7 @@ func denyLabel(t *testing.T, label string) {
 				"apiGroups": []any{""}, "apiVersions": []any{"v1"},
 				"operations": []any{"CREATE", "UPDATE"}, "resources": []any{"configmaps"},
 			}}},
-			"validations": []any{map[string]any{
-				"expression": fmt.Sprintf("!has(object.metadata.labels) || !(%q in object.metadata.labels)", label),
-				"message":    "denied by " + label,
-			}},
+			"validations": []any{validation},
 		},
 	}}
 	binding := &unstructured.Unstructured{Object: map[string]any{
@@ -880,6 +890,83 @@ func denyLabel(t *testing.T, label string) {
 	}); err != nil {
 		t.Fatalf("waiting for the policy to take effect: %v", err)
 	}
+}
+
+func TestAccManifestDryRunReportsForbiddenAdmission(t *testing.T) {
+	skipUnlessAcc(t)
+	name := acctest.RandomWithPrefix("cm")
+	label := acctest.RandomWithPrefix("deny")
+	// Admission answers 403 here, as a missing permission does, but the
+	// identity may patch, so this is a rejection.
+	denyLabel(t, label, "Forbidden")
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: providerFactories(),
+		CheckDestroy:             checkConfigMapGone(t, name),
+		Steps: []resource.TestStep{{
+			Config: providerConfig + fmt.Sprintf(`
+resource "kube_manifest" "test" {
+  cluster = "test"
+  manifest = {
+    apiVersion = "v1"
+    kind       = "ConfigMap"
+    metadata   = { name = %q, namespace = "default", labels = { %q = "x" } }
+  }
+}
+`, name, label),
+			PlanOnly:    true,
+			ExpectError: literal("denied by " + label),
+		}},
+	})
+}
+
+func TestAccManifestDryRunSkipsWithoutPatchPermission(t *testing.T) {
+	skipUnlessAcc(t)
+	resource.Test(t, resource.TestCase{
+		// A read-only identity, as a pull request's plan runs under.
+		ProtoV6ProviderFactories: connectAs(reader(t)),
+		Steps: []resource.TestStep{{
+			Config:             configMapIn("default", acctest.RandomWithPrefix("cm")),
+			PlanOnly:           true,
+			ExpectNonEmptyPlan: true,
+		}},
+	})
+}
+
+func TestAccManifestDryRunSkipsCreateWithoutCreatePermission(t *testing.T) {
+	skipUnlessAcc(t)
+	resource.Test(t, resource.TestCase{
+		// Applying a new object authorizes create as well as patch.
+		ProtoV6ProviderFactories: connectAs(userWith(t, "get", "list", "watch", "patch")),
+		Steps: []resource.TestStep{{
+			Config:             configMapIn("default", acctest.RandomWithPrefix("cm")),
+			PlanOnly:           true,
+			ExpectNonEmptyPlan: true,
+		}},
+	})
+}
+
+func TestAccManifestDryRunSkipsChangeWithoutPatchPermission(t *testing.T) {
+	skipUnlessAcc(t)
+	name := acctest.RandomWithPrefix("cm")
+	readOnly := connectAs(reader(t))
+	resource.Test(t, resource.TestCase{
+		CheckDestroy: checkConfigMapGone(t, name),
+		Steps: []resource.TestStep{{
+			ProtoV6ProviderFactories: providerFactories(),
+			Config:                   configMapConfig(name, "", `{ a = "1" }`),
+		}, {
+			// A pull request changes the object: refresh and the dry run of the
+			// change both run as the reader.
+			ProtoV6ProviderFactories: readOnly,
+			Config:                   configMapConfig(name, "", `{ a = "2" }`),
+			PlanOnly:                 true,
+			ExpectNonEmptyPlan:       true,
+		}, {
+			// Back to the applied config, so destroy runs as the writer.
+			ProtoV6ProviderFactories: providerFactories(),
+			Config:                   configMapConfig(name, "", `{ a = "1" }`),
+		}},
+	})
 }
 
 func TestAccManifestDryRunSkipsMissingNamespace(t *testing.T) {
@@ -917,6 +1004,59 @@ func TestAccManifestDryRunFailsOnCredentialError(t *testing.T) {
 			ExpectError: literal("could not find default credentials"),
 		}},
 	})
+}
+
+// reader returns the configuration of a user who may get, list and watch
+// every object but change none.
+func reader(t *testing.T) *rest.Config {
+	t.Helper()
+	return userWith(t, "get", "list", "watch")
+}
+
+// userWith returns the configuration of a user who may use verbs on every
+// object. envtest runs no controller manager, so the aggregated ClusterRoles
+// such as view have no rules, and the test binds its own.
+func userWith(t *testing.T, verbs ...string) *rest.Config {
+	t.Helper()
+	name := acctest.RandomWithPrefix("user")
+	user, err := testEnv.ControlPlane.AddUser(envtest.User{Name: name}, testConfig)
+	if err != nil {
+		t.Fatalf("adding user: %v", err)
+	}
+	role := &rbacv1.ClusterRole{
+		Name:  name,
+		Rules: []rbacv1.PolicyRule{{APIGroups: []string{"*"}, Resources: []string{"*"}, Verbs: verbs}},
+	}
+	binding := &rbacv1.ClusterRoleBinding{
+		Name:     name,
+		RoleRef:  rbacv1.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "ClusterRole", Name: name},
+		Subjects: []rbacv1.Subject{{APIGroup: "rbac.authorization.k8s.io", Kind: "User", Name: name}},
+	}
+	rbac := clientset(t).RbacV1()
+	if _, err := rbac.ClusterRoles().Create(t.Context(), role, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("creating role %s: %v", name, err)
+	}
+	if _, err := rbac.ClusterRoleBindings().Create(t.Context(), binding, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("binding %s: %v", name, err)
+	}
+	t.Cleanup(func() {
+		ctx := context.WithoutCancel(t.Context())
+		_ = rbac.ClusterRoleBindings().Delete(ctx, name, metav1.DeleteOptions{})
+		_ = rbac.ClusterRoles().Delete(ctx, name, metav1.DeleteOptions{})
+	})
+	return user.Config()
+}
+
+// connectAs serves the provider with every cluster resolving to the envtest
+// API server as cfg's user.
+func connectAs(cfg *rest.Config) map[string]func() (tfprotov6.ProviderServer, error) {
+	return map[string]func() (tfprotov6.ProviderServer, error){
+		"kube": providerserver.NewProtocol6WithError(&kubeProvider{
+			connect: func(context.Context, clusterSpec) (*rest.Config, error) {
+				return rest.CopyConfig(cfg), nil
+			},
+		}),
+	}
 }
 
 // failingConnect serves the provider with every cluster failing to connect
@@ -966,7 +1106,7 @@ resource "kube_manifest" "test" {
 		}, {
 			// A policy that would reject the object doesn't fail a plan that
 			// leaves it unchanged: the dry run only covers planned changes.
-			PreConfig: func() { denyLabel(t, label) },
+			PreConfig: func() { denyLabel(t, label, "") },
 			Config:    config,
 			PlanOnly:  true,
 		}},
