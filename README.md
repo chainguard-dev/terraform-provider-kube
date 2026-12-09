@@ -34,7 +34,7 @@ provider "kube" {
 
 `dns_endpoint = true` connects to a `gke` cluster through its DNS endpoint (`*.gke.goog`), which checks `container.clusters.connect` on the caller's Google identity, so the cluster's public IP endpoint can be closed. The DNS endpoint must allow external traffic (`control_plane_endpoints_config.dns_endpoint_config.allow_external_traffic` on the cluster). If it doesn't, connecting fails and says so. The DNS endpoint serves a publicly trusted Google certificate, which is verified against the system roots rather than the cluster CA.
 
-A cluster is looked up when a resource first uses it, so every value in the map can be known at plan time, even before the cluster exists. Create clusters in a separate configuration that is applied first: values only known after apply are refused.
+A cluster is looked up when a resource first uses it, so every value in the map can be known at plan time, even before the cluster exists. `clusters` can be left out, or the provider block dropped, in a configuration that creates no `kube_manifest`, such as one that only carries a module whose kube resources have `count = 0`: Terraform configures the provider for such a module all the same. Create clusters in a separate configuration that is applied first: values only known after apply are refused.
 
 A cluster key must stay in the map until every resource on it is destroyed. If the cluster is gone already, remove its resources with `terraform state rm`.
 
