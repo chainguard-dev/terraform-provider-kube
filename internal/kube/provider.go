@@ -50,8 +50,10 @@ func (p *kubeProvider) Schema(_ context.Context, _ provider.SchemaRequest, resp 
 		Description: "Applies Kubernetes manifests to the clusters named here; each resource picks one with its cluster argument.",
 		Attributes: map[string]schema.Attribute{
 			"clusters": schema.MapNestedAttribute{
-				Description: "Clusters by the key resources name in their cluster argument.",
-				Required:    true,
+				Description: "Clusters by the key resources name in their cluster argument. Optional, so a configuration that " +
+					"only carries modules whose kube_manifest resources it doesn't create, such as one with count = 0, needs no " +
+					"provider block.",
+				Optional: true,
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
 						"type": schema.StringAttribute{

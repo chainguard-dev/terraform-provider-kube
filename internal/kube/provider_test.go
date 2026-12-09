@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 )
 
 func TestClusterSpecFor(t *testing.T) {
@@ -65,4 +66,41 @@ func TestClusterSpecFor(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A configuration without a provider block plans while it creates no
+// kube_manifest, as one carrying a module with count = 0 does, and a resource
+// that names a cluster then fails at plan instead of the provider failing to
+// configure. Nothing reaches a cluster, so this runs without TF_ACC.
+func TestProviderWithoutClusters(t *testing.T) {
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: providerFactories(),
+		Steps: []resource.TestStep{{
+			Config: `
+resource "kube_manifest" "unused" {
+  count   = 0
+  cluster = "test"
+  manifest = {
+    apiVersion = "v1"
+    kind       = "ConfigMap"
+    metadata   = { name = "unused", namespace = "default" }
+  }
+}
+`,
+			PlanOnly: true,
+		}, {
+			Config: `
+resource "kube_manifest" "test" {
+  cluster = "test"
+  manifest = {
+    apiVersion = "v1"
+    kind       = "ConfigMap"
+    metadata   = { name = "test", namespace = "default" }
+  }
+}
+`,
+			PlanOnly:    true,
+			ExpectError: literal("not in the provider's clusters map"),
+		}},
+	})
 }
