@@ -245,17 +245,34 @@ func (r *manifestResource) ModifyPlan(ctx context.Context, req resource.ModifyPl
 	if id, _ := identityOf(&plan); plan.Cluster.IsUnknown() || plan.ForceConflicts.IsUnknown() || id.namespaceUnknown {
 		return
 	}
-	if err := r.dryRun(ctx, &plan, planned); err != nil {
+	err = r.dryRun(ctx, &plan, planned, req.State.Raw.IsNull())
+	if denied, ok := errors.AsType[*patchDeniedError](err); ok {
+		resp.Diagnostics.AddAttributeWarning(path.Root("manifest"), "Manifest not checked with the API server", denied.Error())
+		return
+	}
+	if err != nil {
 		resp.Diagnostics.AddAttributeError(path.Root("manifest"), "Dry run rejected the manifest", err.Error())
 	}
+}
+
+// patchDeniedError reports a dry run the plan's identity isn't allowed to
+// make, such as a read-only identity planning a change. The plan goes ahead
+// without the check, which the apply's identity makes when it applies.
+type patchDeniedError struct {
+	object string
+}
+
+func (e *patchDeniedError) Error() string {
+	return fmt.Sprintf("The plan's identity may not apply %s, so the plan didn't dry-run the change. The apply still checks it.", e.object)
 }
 
 // dryRun applies obj with a server-side dry run. Objects it can't check yet
 // are skipped: those on a cluster that doesn't exist yet, as on the first
 // apply of a new environment, and those whose kind or namespace the same
-// apply creates first. Any other connection error, such as missing
+// apply creates first. One the identity may not patch returns a
+// *patchDeniedError. Any other connection error, such as missing
 // credentials, fails the plan as the apply would.
-func (r *manifestResource) dryRun(ctx context.Context, plan *manifestModel, obj map[string]any) error {
+func (r *manifestResource) dryRun(ctx context.Context, plan *manifestModel, obj map[string]any, creating bool) error {
 	if r.clusters == nil {
 		return nil
 	}
@@ -279,10 +296,63 @@ func (r *manifestResource) dryRun(ctx context.Context, plan *manifestModel, obj 
 		tflog.Debug(ctx, "Skipping dry run: namespace not created yet", map[string]any{"error": err.Error()})
 		return nil
 	}
+	if apierrors.IsForbidden(err) {
+		// Admission can answer 403 too, and that is a rejection the plan
+		// must report. Only a missing permission skips the check: patch,
+		// which a server-side apply always needs, and create for an object
+		// it creates.
+		verbs := []string{"patch"}
+		if creating {
+			verbs = append(verbs, "create")
+		}
+		allowed, aerr := r.mayApply(ctx, plan.Cluster.ValueString(), u, verbs)
+		if aerr != nil {
+			return fmt.Errorf("server-side apply of %s: %w (checking access: %w)", identity(u), err, aerr)
+		}
+		if !allowed {
+			tflog.Debug(ctx, "Skipping dry run: no permission to patch", map[string]any{"error": err.Error()})
+			return &patchDeniedError{object: identity(u)}
+		}
+	}
 	if err != nil {
 		return fmt.Errorf("server-side apply of %s: %w", identity(u), err)
 	}
 	return nil
+}
+
+// mayApply asks the API server whether the provider's identity may apply u
+// with each of verbs.
+func (r *manifestResource) mayApply(ctx context.Context, cluster string, u *unstructured.Unstructured, verbs []string) (bool, error) {
+	c, mapping, err := r.mapping(ctx, cluster, u.GroupVersionKind())
+	if err != nil {
+		return false, err
+	}
+	reviews := c.dynamic.Resource(k8sschema.GroupVersionResource{Group: "authorization.k8s.io", Version: "v1", Resource: "selfsubjectaccessreviews"})
+	for _, verb := range verbs {
+		review := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "authorization.k8s.io/v1",
+			"kind":       "SelfSubjectAccessReview",
+			"spec": map[string]any{
+				"resourceAttributes": map[string]any{
+					"verb":      verb,
+					"group":     mapping.Resource.Group,
+					"version":   mapping.Resource.Version,
+					"resource":  mapping.Resource.Resource,
+					"namespace": u.GetNamespace(),
+					"name":      u.GetName(),
+				},
+			},
+		}}
+		got, err := reviews.Create(ctx, review, metav1.CreateOptions{})
+		if err != nil {
+			return false, err
+		}
+		allowed, _, err := unstructured.NestedBool(got.Object, "status", "allowed")
+		if err != nil || !allowed {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 func (r *manifestResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -377,7 +447,10 @@ func (r *manifestResource) Read(ctx context.Context, req resource.ReadRequest, r
 	// difference reported as drift.
 	if !projected.Equal(state.Manifest) {
 		applied, err := serverSideApply(ctx, ri, u, true, true)
-		if err != nil {
+		if apierrors.IsForbidden(err) {
+			resp.Diagnostics.AddWarning("Drift not checked with the API server",
+				fmt.Sprintf("Reading %s found values that differ from the manifest, and the identity may not dry-run it to tell the server's own spelling of a value, such as 1Gi for 1024Mi, from a real change. The plan shows both as drift.", identity(u)))
+		} else if err != nil {
 			tflog.Debug(ctx, "Reporting drift without a dry run", map[string]any{"error": err.Error()})
 		} else {
 			var appliedObj any = applied.Object
