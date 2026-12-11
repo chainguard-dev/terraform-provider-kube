@@ -163,14 +163,24 @@ type gkeClientOptions struct {
 
 // connectGKE looks up the cluster's endpoint and CA and authenticates with
 // Google credentials, which GKE accepts as bearer tokens on its IP and DNS
-// endpoints alike. The same token describes the cluster and calls it.
+// endpoints alike.
 func connectGKE(ctx context.Context, spec clusterSpec, o gkeClientOptions) (*rest.Config, error) {
 	ts, err := gkeTokenSource(ctx, spec, o.iamCredentials)
 	if err != nil {
 		return nil, err
 	}
 
-	svc, err := container.NewService(ctx, append(slices.Clone(o.container), option.WithTokenSource(ts))...)
+	// Without impersonation the GKE API client finds the ambient credentials
+	// itself, so it keeps what they carry besides a token, such as an ADC
+	// file's quota_project_id: a token source alone would drop it. With
+	// impersonation the impersonated account both describes and calls the
+	// cluster, and no quota project is sent, since that account may not be
+	// allowed to bill the ambient one's.
+	containerOpts := o.container
+	if spec.impersonate != "" {
+		containerOpts = append(slices.Clone(containerOpts), option.WithTokenSource(ts))
+	}
+	svc, err := container.NewService(ctx, containerOpts...)
 	if err != nil {
 		return nil, err
 	}

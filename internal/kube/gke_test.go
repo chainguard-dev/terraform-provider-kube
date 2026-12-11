@@ -49,6 +49,10 @@ func TestConnectGKE(t *testing.T) {
 		name        string
 		dnsEndpoint bool
 		impersonate string
+		// quotaProject is the ADC file's quota_project_id, empty for none.
+		quotaProject string
+		// wantQuotaProject is the X-Goog-User-Project the GKE API must get.
+		wantQuotaProject string
 		// iamStatus is the IAM Credentials API's answer, 0 for 200.
 		iamStatus int
 		status    int
@@ -66,6 +70,30 @@ func TestConnectGKE(t *testing.T) {
 			"endpoint":                    "203.0.113.10",
 			"masterAuth":                  masterAuth,
 			"controlPlaneEndpointsConfig": dnsEndpoint(true),
+		},
+		wantHost: "https://203.0.113.10",
+		wantCA:   ca,
+	}, {
+		name:             "ambient credentials with a quota project",
+		quotaProject:     "billing-p",
+		wantQuotaProject: "billing-p",
+		status:           http.StatusOK,
+		cluster: map[string]any{
+			"endpoint":   "203.0.113.10",
+			"masterAuth": masterAuth,
+		},
+		wantHost: "https://203.0.113.10",
+		wantCA:   ca,
+	}, {
+		// The impersonated account may not bill the ambient one's quota
+		// project, so none is sent.
+		name:         "as a service account, with a quota project in ADC",
+		impersonate:  planAccount,
+		quotaProject: "billing-p",
+		status:       http.StatusOK,
+		cluster: map[string]any{
+			"endpoint":   "203.0.113.10",
+			"masterAuth": masterAuth,
 		},
 		wantHost: "https://203.0.113.10",
 		wantCA:   ca,
@@ -149,7 +177,6 @@ func TestConnectGKE(t *testing.T) {
 			if tc.impersonate != "" {
 				wantToken = impersonatedToken
 			}
-			var describeAuth string
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				switch r.URL.Path {
@@ -171,7 +198,15 @@ func TestConnectGKE(t *testing.T) {
 					}
 					_ = json.NewEncoder(w).Encode(map[string]any{"accessToken": impersonatedToken, "expireTime": time.Now().Add(time.Hour).Format(time.RFC3339)})
 				case "/v1/projects/p/locations/us-central1/clusters/" + spec.name:
-					describeAuth = r.Header.Get("Authorization")
+					// Checked here, in the server's goroutine, rather than
+					// recorded for the test's: t.Errorf is safe to call from
+					// any goroutine, a shared variable isn't.
+					if got, want := r.Header.Get("Authorization"), "Bearer "+wantToken; got != want {
+						t.Errorf("GKE API Authorization: got = %q, want = %q", got, want)
+					}
+					if got := r.Header.Get("X-Goog-User-Project"); got != tc.wantQuotaProject {
+						t.Errorf("GKE API X-Goog-User-Project: got = %q, want = %q", got, tc.wantQuotaProject)
+					}
 					w.WriteHeader(tc.status)
 					_ = json.NewEncoder(w).Encode(tc.cluster)
 				default:
@@ -179,7 +214,9 @@ func TestConnectGKE(t *testing.T) {
 				}
 			}))
 			t.Cleanup(srv.Close)
-			t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", writeServiceAccountKey(t, srv.URL+"/token"))
+			t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", writeServiceAccountKey(t, srv.URL+"/token", tc.quotaProject))
+			// The environment's quota project would override the ADC file's.
+			t.Setenv("GOOGLE_CLOUD_QUOTA_PROJECT", "")
 			fake, err := url.Parse(srv.URL)
 			if err != nil {
 				t.Fatal(err)
@@ -212,9 +249,6 @@ func TestConnectGKE(t *testing.T) {
 			if err != nil {
 				t.Fatalf("connectGKE: %v", err)
 			}
-			if got, want := describeAuth, "Bearer "+wantToken; got != want {
-				t.Errorf("GKE API Authorization: got = %q, want = %q", got, want)
-			}
 			if got := cfg.Host; got != tc.wantHost {
 				t.Errorf("host: got = %q, want = %q", got, tc.wantHost)
 			}
@@ -244,8 +278,9 @@ func TestConnectGKE(t *testing.T) {
 }
 
 // writeServiceAccountKey writes a service account key that exchanges its
-// signed assertion at tokenURI, and returns its path.
-func writeServiceAccountKey(t *testing.T, tokenURI string) string {
+// signed assertion at tokenURI, with quotaProject as its quota_project_id
+// unless that's empty, and returns its path.
+func writeServiceAccountKey(t *testing.T, tokenURI, quotaProject string) string {
 	t.Helper()
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
@@ -255,7 +290,7 @@ func writeServiceAccountKey(t *testing.T, tokenURI string) string {
 	if err != nil {
 		t.Fatalf("encoding key: %v", err)
 	}
-	body, err := json.Marshal(map[string]string{
+	fields := map[string]string{
 		"type":           "service_account",
 		"project_id":     "p",
 		"private_key_id": acctest.RandString(8),
@@ -263,7 +298,11 @@ func writeServiceAccountKey(t *testing.T, tokenURI string) string {
 		"client_email":   "test@p.iam.gserviceaccount.com",
 		"client_id":      "1",
 		"token_uri":      tokenURI,
-	})
+	}
+	if quotaProject != "" {
+		fields["quota_project_id"] = quotaProject
+	}
+	body, err := json.Marshal(fields)
 	if err != nil {
 		t.Fatalf("encoding service account key: %v", err)
 	}
