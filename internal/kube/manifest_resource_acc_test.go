@@ -1215,11 +1215,10 @@ type roundTripperFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
-// An import ID computed from a for_each, as callers adopting a rendered chart
-// write it, imports a ConfigMap. The same import naming a Secret, into a
-// manifest that declares a ConfigMap, is refused before the provider sends any
-// request for it, so the Secret's data never reaches the plan.
-func TestAccManifestImportRefusesSecretBeforeRequest(t *testing.T) {
+// TestAccManifestRefusesSecretBeforeRequest plans a Secret manifest and then
+// imports a Secret ID into a ConfigMap manifest, and checks that neither sent
+// a request for a Secret, before importing the ConfigMap the same way.
+func TestAccManifestRefusesSecretBeforeRequest(t *testing.T) {
 	skipUnlessAcc(t)
 	name := acctest.RandomWithPrefix("cm")
 	secret := acctest.RandomWithPrefix("creds")
@@ -1263,9 +1262,24 @@ import {
 		ProtoV6ProviderFactories: recordingFactories(log),
 		CheckDestroy:             checkConfigMapGone(t, name),
 		Steps: []resource.TestStep{{
+			// A manifest naming the existing Secret, as a configuration that
+			// lets a controller fill in its data would.
+			Config: providerConfig + fmt.Sprintf(`
+resource "kube_manifest" "secret" {
+  cluster  = "test"
+  manifest = {
+    apiVersion = "v1"
+    kind       = "Secret"
+    metadata   = { name = %q, namespace = "default" }
+    data       = { token = "" }
+  }
+}
+`, secret),
+			ExpectError: literal(secretRefusedSummary),
+		}, {
 			PreConfig:   func() { applyAs(t, "helm", name, map[string]string{"a": "1"}) },
 			Config:      computed("test/v1/Secret/default/" + secret),
-			ExpectError: literal("Import of a Secret refused"),
+			ExpectError: literal(secretRefusedSummary),
 		}, {
 			PreConfig: func() {
 				if got := log.secretPaths(); len(got) != 0 {
