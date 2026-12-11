@@ -23,6 +23,15 @@ provider "kube" {
       location = "us-central1"
       name     = "my-gke-cluster"
     }
+    # Reached as a service account the ambient credentials can mint tokens
+    # for, such as a read-only one for plans.
+    us-central1-plan = {
+      type                        = "gke"
+      project                     = "my-project"
+      location                    = "us-central1"
+      name                        = "my-gke-cluster"
+      impersonate_service_account = "k8s-plan@my-project.iam.gserviceaccount.com"
+    }
     us-west-2 = {
       type     = "eks"
       location = "us-west-2"
@@ -51,4 +60,5 @@ Required:
 Optional:
 
 - `dns_endpoint` (Boolean) Connect to a gke cluster through its DNS endpoint, which checks the caller's container.clusters.connect permission, rather than its IP endpoint. The DNS endpoint must allow external traffic. Not set for eks.
+- `impersonate_service_account` (String) Email of a service account to reach a gke cluster as. The ambient Google credentials mint its tokens, so they need roles/iam.serviceAccountTokenCreator on it, and its tokens both describe the cluster and authenticate to it, so the cluster's RBAC sees that account. Unset, the ambient credentials are used directly. Not set for eks.
 - `project` (String) GCP project of a gke cluster. Not set for eks.
