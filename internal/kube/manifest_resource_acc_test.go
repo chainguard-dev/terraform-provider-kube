@@ -1233,14 +1233,16 @@ func TestAccManifestImportRefusesSecretBeforeRequest(t *testing.T) {
 	t.Cleanup(func() {
 		_ = clientset(t).CoreV1().Secrets("default").Delete(context.Background(), secret, metav1.DeleteOptions{})
 	})
-	keyed := func(id string) string {
+	// The import ID is an expression, as in a configuration that derives it
+	// from a module output, not a literal. The testing framework can't read
+	// state for a for_each instance, so the resource and import are single.
+	computed := func(id string) string {
 		return providerConfig + fmt.Sprintf(`
 locals {
   ids = { adopt = %q }
 }
 
 resource "kube_manifest" "test" {
-  for_each = local.ids
   cluster  = "test"
   manifest = {
     apiVersion = "v1"
@@ -1251,9 +1253,8 @@ resource "kube_manifest" "test" {
 }
 
 import {
-  for_each = local.ids
-  to       = kube_manifest.test[each.key]
-  id       = each.value
+  to = kube_manifest.test
+  id = local.ids["adopt"]
 }
 `, id, name)
 	}
@@ -1263,7 +1264,7 @@ import {
 		CheckDestroy:             checkConfigMapGone(t, name),
 		Steps: []resource.TestStep{{
 			PreConfig:   func() { applyAs(t, "helm", name, map[string]string{"a": "1"}) },
-			Config:      keyed("test/v1/Secret/default/" + secret),
+			Config:      computed("test/v1/Secret/default/" + secret),
 			ExpectError: literal("Import of a Secret refused"),
 		}, {
 			PreConfig: func() {
@@ -1271,9 +1272,9 @@ import {
 					t.Fatalf("the refused import sent requests for Secrets: %v", got)
 				}
 			},
-			Config: keyed("test/v1/ConfigMap/default/" + name),
+			Config: computed("test/v1/ConfigMap/default/" + name),
 			ConfigPlanChecks: resource.ConfigPlanChecks{
-				PreApply: []plancheck.PlanCheck{plancheck.ExpectResourceAction(`kube_manifest.test["adopt"]`, plancheck.ResourceActionUpdate)},
+				PreApply: []plancheck.PlanCheck{plancheck.ExpectResourceAction("kube_manifest.test", plancheck.ResourceActionUpdate)},
 			},
 			Check: checkConfigMapData(t, name, map[string]string{"a": "1"}),
 		}},
