@@ -39,6 +39,8 @@ type clusterModel struct {
 	Location    types.String `tfsdk:"location"`
 	Name        types.String `tfsdk:"name"`
 	DNSEndpoint types.Bool   `tfsdk:"dns_endpoint"`
+	// Impersonate is the service account a gke cluster is reached as.
+	Impersonate types.String `tfsdk:"impersonate_service_account"`
 }
 
 func (p *kubeProvider) Metadata(_ context.Context, _ provider.MetadataRequest, resp *provider.MetadataResponse) {
@@ -68,6 +70,13 @@ func (p *kubeProvider) Schema(_ context.Context, _ provider.SchemaRequest, resp 
 								"rather than its IP endpoint. The DNS endpoint must allow external traffic. Not set for eks.",
 							Optional: true,
 						},
+						"impersonate_service_account": schema.StringAttribute{
+							Description: "Email of a service account to reach a gke cluster as. The ambient Google credentials mint its " +
+								"tokens, so they need roles/iam.serviceAccountTokenCreator on it, and its tokens both describe the cluster " +
+								"and authenticate to it, so the cluster's RBAC sees that account. Unset, the ambient credentials are used " +
+								"directly. Not set for eks.",
+							Optional: true,
+						},
 					},
 				},
 			},
@@ -84,7 +93,7 @@ func (p *kubeProvider) Configure(ctx context.Context, req provider.ConfigureRequ
 
 	specs := make(map[string]clusterSpec, len(cfg.Clusters))
 	for key, c := range cfg.Clusters {
-		if c.Type.IsUnknown() || c.Project.IsUnknown() || c.Location.IsUnknown() || c.Name.IsUnknown() || c.DNSEndpoint.IsUnknown() {
+		if c.Type.IsUnknown() || c.Project.IsUnknown() || c.Location.IsUnknown() || c.Name.IsUnknown() || c.DNSEndpoint.IsUnknown() || c.Impersonate.IsUnknown() {
 			resp.Diagnostics.AddError("Unknown cluster configuration",
 				"Cluster "+key+" has a value that is only known after apply. Create clusters in a separate configuration that is applied first.")
 			continue
@@ -125,11 +134,16 @@ func clusterSpecFor(c clusterModel) (clusterSpec, error) {
 		location:    c.Location.ValueString(),
 		name:        c.Name.ValueString(),
 		dnsEndpoint: c.DNSEndpoint.ValueBool(),
+		impersonate: c.Impersonate.ValueString(),
 	}
 	switch spec.typ {
 	case "gke":
 		if spec.project == "" {
 			return clusterSpec{}, errors.New(`type "gke" needs a project`)
+		}
+		// An empty account would quietly fall back to the ambient credentials.
+		if !c.Impersonate.IsNull() && spec.impersonate == "" {
+			return clusterSpec{}, errors.New(`impersonate_service_account is empty, set it to null to use the ambient credentials`)
 		}
 	case "eks":
 		if !c.Project.IsNull() {
@@ -137,6 +151,9 @@ func clusterSpecFor(c clusterModel) (clusterSpec, error) {
 		}
 		if !c.DNSEndpoint.IsNull() {
 			return clusterSpec{}, errors.New(`type "eks" takes no dns_endpoint, it's a gke setting`)
+		}
+		if !c.Impersonate.IsNull() {
+			return clusterSpec{}, errors.New(`type "eks" takes no impersonate_service_account, it's a gke setting`)
 		}
 	default:
 		return clusterSpec{}, fmt.Errorf(`unsupported type %q, want "gke" or "eks"`, spec.typ)

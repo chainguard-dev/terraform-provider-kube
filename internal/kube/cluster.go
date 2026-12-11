@@ -11,12 +11,14 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"sync"
 
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
 	container "google.golang.org/api/container/v1"
 	"google.golang.org/api/googleapi"
+	"google.golang.org/api/impersonate"
 	"google.golang.org/api/option"
 	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/discovery/cached/memory"
@@ -35,12 +37,20 @@ type clusterSpec struct {
 	// dnsEndpoint connects a gke cluster through its DNS endpoint rather than
 	// its IP endpoint.
 	dnsEndpoint bool
+	// impersonate is the service account a gke cluster is reached as, through
+	// the ambient credentials, or empty to use those credentials directly.
+	impersonate string
 }
 
-// String names the cluster the way its cloud does.
+// String names the cluster the way its cloud does, and the account a gke
+// cluster is reached as when that isn't the ambient one.
 func (s clusterSpec) String() string {
 	if s.typ == "gke" {
-		return fmt.Sprintf("gke cluster projects/%s/locations/%s/clusters/%s", s.project, s.location, s.name)
+		name := fmt.Sprintf("gke cluster projects/%s/locations/%s/clusters/%s", s.project, s.location, s.name)
+		if s.impersonate != "" {
+			name += " as " + s.impersonate
+		}
+		return name
 	}
 	return fmt.Sprintf("%s cluster %s in %s", s.typ, s.name, s.location)
 }
@@ -136,7 +146,7 @@ func newClusterClient(cfg *rest.Config) (*clusterClient, error) {
 func connectCluster(ctx context.Context, spec clusterSpec) (*rest.Config, error) {
 	switch spec.typ {
 	case "gke":
-		return connectGKE(ctx, spec)
+		return connectGKE(ctx, spec, gkeClientOptions{})
 	case "eks":
 		return connectEKS(ctx, spec)
 	default:
@@ -144,19 +154,23 @@ func connectCluster(ctx context.Context, spec clusterSpec) (*rest.Config, error)
 	}
 }
 
-// connectGKE looks up the cluster's endpoint and CA and authenticates with the
-// ambient Google credentials, which GKE accepts as bearer tokens on its IP and
-// DNS endpoints alike. opts reach only the GKE API client, so tests can point
-// it at a fake.
-func connectGKE(ctx context.Context, spec clusterSpec, opts ...option.ClientOption) (*rest.Config, error) {
-	// The token source outlives this call: rest clients use it for every
-	// request, long after the provider's configure context is gone.
-	ts, err := google.DefaultTokenSource(context.WithoutCancel(ctx), cloudPlatformScope)
+// gkeClientOptions reach the Google API clients connectGKE builds, so tests
+// can point them at a fake.
+type gkeClientOptions struct {
+	container      []option.ClientOption
+	iamCredentials []option.ClientOption
+}
+
+// connectGKE looks up the cluster's endpoint and CA and authenticates with
+// Google credentials, which GKE accepts as bearer tokens on its IP and DNS
+// endpoints alike. The same token describes the cluster and calls it.
+func connectGKE(ctx context.Context, spec clusterSpec, o gkeClientOptions) (*rest.Config, error) {
+	ts, err := gkeTokenSource(ctx, spec, o.iamCredentials)
 	if err != nil {
-		return nil, fmt.Errorf("finding Google credentials: %w", err)
+		return nil, err
 	}
 
-	svc, err := container.NewService(ctx, opts...)
+	svc, err := container.NewService(ctx, append(slices.Clone(o.container), option.WithTokenSource(ts))...)
 	if err != nil {
 		return nil, err
 	}
@@ -183,6 +197,31 @@ func connectGKE(ctx context.Context, spec clusterSpec, opts ...option.ClientOpti
 		QPS:   50,
 		Burst: 100,
 	}, nil
+}
+
+// gkeTokenSource returns the ambient Google credentials, or, when the spec
+// names a service account, that account's tokens, which the ambient
+// credentials mint through the IAM Credentials API and so need
+// roles/iam.serviceAccountTokenCreator on it.
+func gkeTokenSource(ctx context.Context, spec clusterSpec, iamOpts []option.ClientOption) (oauth2.TokenSource, error) {
+	// The token source outlives this call: rest clients use it for every
+	// request, long after the provider's configure context is gone.
+	ctx = context.WithoutCancel(ctx)
+	if spec.impersonate == "" {
+		ts, err := google.DefaultTokenSource(ctx, cloudPlatformScope)
+		if err != nil {
+			return nil, fmt.Errorf("finding Google credentials: %w", err)
+		}
+		return ts, nil
+	}
+	ts, err := impersonate.CredentialsTokenSource(ctx, impersonate.CredentialsConfig{
+		TargetPrincipal: spec.impersonate,
+		Scopes:          []string{cloudPlatformScope},
+	}, iamOpts...)
+	if err != nil {
+		return nil, fmt.Errorf("impersonating %s: %w", spec.impersonate, err)
+	}
+	return ts, nil
 }
 
 // gkeEndpoint returns the cluster's endpoint to connect to and the CA to

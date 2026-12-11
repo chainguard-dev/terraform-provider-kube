@@ -15,21 +15,26 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
 	"google.golang.org/api/option"
 )
 
-// TestConnectGKE drives the real Google credential and GKE API clients
-// against a fake: a service account key whose token_uri points at it, and
-// the GKE API endpoint.
+// TestConnectGKE drives the real Google credential, IAM Credentials and GKE
+// API clients against a fake: a service account key whose token_uri points
+// at it, the IAM Credentials API, and the GKE API endpoint.
 func TestConnectGKE(t *testing.T) {
 	ca := []byte(acctest.RandomWithPrefix("ca"))
 	accessToken := acctest.RandomWithPrefix("token")
+	impersonatedToken := acctest.RandomWithPrefix("impersonated")
+	const planAccount = "plan@p.iam.gserviceaccount.com"
 	spec := clusterSpec{typ: "gke", project: "p", location: "us-central1", name: acctest.RandomWithPrefix("c")}
 
 	masterAuth := map[string]any{"clusterCaCertificate": base64.StdEncoding.EncodeToString(ca)}
@@ -43,9 +48,12 @@ func TestConnectGKE(t *testing.T) {
 	tests := []struct {
 		name        string
 		dnsEndpoint bool
-		status      int
-		cluster     map[string]any
-		wantHost    string
+		impersonate string
+		// iamStatus is the IAM Credentials API's answer, 0 for 200.
+		iamStatus int
+		status    int
+		cluster   map[string]any
+		wantHost  string
 		// wantCA is the CA the client trusts, nil for the system roots.
 		wantCA  []byte
 		wantErr string
@@ -61,6 +69,27 @@ func TestConnectGKE(t *testing.T) {
 		},
 		wantHost: "https://203.0.113.10",
 		wantCA:   ca,
+	}, {
+		name:        "as a service account",
+		impersonate: planAccount,
+		status:      http.StatusOK,
+		cluster: map[string]any{
+			"endpoint":                    "203.0.113.10",
+			"masterAuth":                  masterAuth,
+			"controlPlaneEndpointsConfig": dnsEndpoint(true),
+		},
+		wantHost: "https://203.0.113.10",
+		wantCA:   ca,
+	}, {
+		name:        "as a service account the caller can't impersonate",
+		impersonate: planAccount,
+		iamStatus:   http.StatusForbidden,
+		status:      http.StatusOK,
+		cluster: map[string]any{
+			"endpoint":   "203.0.113.10",
+			"masterAuth": masterAuth,
+		},
+		wantErr: "impersonate: status code 403",
 	}, {
 		name:        "dns endpoint",
 		dnsEndpoint: true,
@@ -116,12 +145,33 @@ func TestConnectGKE(t *testing.T) {
 	}}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			wantToken := accessToken
+			if tc.impersonate != "" {
+				wantToken = impersonatedToken
+			}
+			var describeAuth string
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				switch r.URL.Path {
 				case "/token":
 					_ = json.NewEncoder(w).Encode(map[string]any{"access_token": accessToken, "token_type": "Bearer", "expires_in": 3600})
+				case "/v1/projects/-/serviceAccounts/" + tc.impersonate + ":generateAccessToken":
+					var req struct {
+						Scope []string `json:"scope"`
+					}
+					if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+						t.Errorf("decoding generateAccessToken request: %v", err)
+					}
+					if want := []string{cloudPlatformScope}; !slices.Equal(req.Scope, want) {
+						t.Errorf("generateAccessToken scope: got = %q, want = %q", req.Scope, want)
+					}
+					if tc.iamStatus != 0 {
+						http.Error(w, "denied", tc.iamStatus)
+						return
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"accessToken": impersonatedToken, "expireTime": time.Now().Add(time.Hour).Format(time.RFC3339)})
 				case "/v1/projects/p/locations/us-central1/clusters/" + spec.name:
+					describeAuth = r.Header.Get("Authorization")
 					w.WriteHeader(tc.status)
 					_ = json.NewEncoder(w).Encode(tc.cluster)
 				default:
@@ -130,10 +180,26 @@ func TestConnectGKE(t *testing.T) {
 			}))
 			t.Cleanup(srv.Close)
 			t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", writeServiceAccountKey(t, srv.URL+"/token"))
+			fake, err := url.Parse(srv.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
 
 			spec := spec
 			spec.dnsEndpoint = tc.dnsEndpoint
-			cfg, err := connectGKE(t.Context(), spec, option.WithEndpoint(srv.URL+"/"))
+			spec.impersonate = tc.impersonate
+			cfg, err := connectGKE(t.Context(), spec, gkeClientOptions{
+				container: []option.ClientOption{option.WithEndpoint(srv.URL + "/")},
+				// The IAM Credentials endpoint is fixed, so its requests are
+				// sent to the fake instead.
+				iamCredentials: []option.ClientOption{option.WithHTTPClient(&http.Client{
+					Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+						r = r.Clone(r.Context())
+						r.URL.Scheme, r.URL.Host = fake.Scheme, fake.Host
+						return http.DefaultTransport.RoundTrip(r)
+					}),
+				})},
+			})
 			if tc.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("error: got = %v, want = %q", err, tc.wantErr)
@@ -145,6 +211,9 @@ func TestConnectGKE(t *testing.T) {
 			}
 			if err != nil {
 				t.Fatalf("connectGKE: %v", err)
+			}
+			if got, want := describeAuth, "Bearer "+wantToken; got != want {
+				t.Errorf("GKE API Authorization: got = %q, want = %q", got, want)
 			}
 			if got := cfg.Host; got != tc.wantHost {
 				t.Errorf("host: got = %q, want = %q", got, tc.wantHost)
@@ -167,7 +236,7 @@ func TestConnectGKE(t *testing.T) {
 				t.Fatalf("round trip: %v", err)
 			}
 			_ = resp.Body.Close()
-			if got, want := auth, "Bearer "+accessToken; got != want {
+			if got, want := auth, "Bearer "+wantToken; got != want {
 				t.Errorf("Authorization: got = %q, want = %q", got, want)
 			}
 		})

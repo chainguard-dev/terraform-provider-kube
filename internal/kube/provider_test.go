@@ -33,6 +33,14 @@ func TestClusterSpecFor(t *testing.T) {
 		cluster: clusterModel{Type: types.StringValue("gke"), Project: types.StringValue("p"), Location: types.StringValue("us-central1"), Name: types.StringValue("c"), DNSEndpoint: types.BoolValue(true)},
 		want:    clusterSpec{typ: "gke", project: "p", location: "us-central1", name: "c", dnsEndpoint: true},
 	}, {
+		name:    "gke as a service account",
+		cluster: clusterModel{Type: types.StringValue("gke"), Project: types.StringValue("p"), Location: types.StringValue("us-central1"), Name: types.StringValue("c"), Impersonate: types.StringValue("plan@p.iam.gserviceaccount.com")},
+		want:    clusterSpec{typ: "gke", project: "p", location: "us-central1", name: "c", impersonate: "plan@p.iam.gserviceaccount.com"},
+	}, {
+		name:    "gke with an empty service account",
+		cluster: clusterModel{Type: types.StringValue("gke"), Project: types.StringValue("p"), Location: types.StringValue("us-central1"), Name: types.StringValue("c"), Impersonate: types.StringValue("")},
+		wantErr: "impersonate_service_account is empty",
+	}, {
 		name:    "eks",
 		cluster: clusterModel{Type: types.StringValue("eks"), Project: types.StringNull(), Location: types.StringValue("us-west-2"), Name: types.StringValue("c")},
 		want:    clusterSpec{typ: "eks", location: "us-west-2", name: "c"},
@@ -44,6 +52,10 @@ func TestClusterSpecFor(t *testing.T) {
 		name:    "eks with dns_endpoint",
 		cluster: clusterModel{Type: types.StringValue("eks"), Project: types.StringNull(), Location: types.StringValue("us-west-2"), Name: types.StringValue("c"), DNSEndpoint: types.BoolValue(false)},
 		wantErr: `type "eks" takes no dns_endpoint`,
+	}, {
+		name:    "eks with impersonate_service_account",
+		cluster: clusterModel{Type: types.StringValue("eks"), Project: types.StringNull(), Location: types.StringValue("us-west-2"), Name: types.StringValue("c"), Impersonate: types.StringValue("plan@p.iam.gserviceaccount.com")},
+		wantErr: `type "eks" takes no impersonate_service_account`,
 	}, {
 		name:    "unknown type",
 		cluster: clusterModel{Type: types.StringValue("aks"), Project: types.StringNull(), Location: types.StringValue("l"), Name: types.StringValue("c")},
