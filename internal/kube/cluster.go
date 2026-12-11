@@ -20,6 +20,7 @@ import (
 	"google.golang.org/api/googleapi"
 	"google.golang.org/api/impersonate"
 	"google.golang.org/api/option"
+	htransport "google.golang.org/api/transport/http"
 	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/discovery/cached/memory"
 	"k8s.io/client-go/dynamic"
@@ -157,7 +158,10 @@ func connectCluster(ctx context.Context, spec clusterSpec) (*rest.Config, error)
 // gkeClientOptions reach the Google API clients connectGKE builds, so tests
 // can point them at a fake.
 type gkeClientOptions struct {
-	container      []option.ClientOption
+	container []option.ClientOption
+	// transport configures the connection the impersonated GKE API client
+	// makes, such as the client certificate it presents.
+	transport      []option.ClientOption
 	iamCredentials []option.ClientOption
 }
 
@@ -178,11 +182,19 @@ func connectGKE(ctx context.Context, spec clusterSpec, o gkeClientOptions) (*res
 	// allowed to bill the ambient one's. The client gets an HTTP client of
 	// its own for that: given only a token source, the SDK still adds the
 	// environment's quota project, and an empty WithQuotaProject falls back
-	// to it too, but it sends a supplied client's requests as they are.
+	// to it too, but it sends a supplied client's requests as they are. That
+	// client's connection comes from the SDK, unauthenticated, so it still
+	// presents the client certificate GOOGLE_API_USE_CLIENT_CERTIFICATE
+	// enables, which the GKE API's mTLS endpoint requires; the SDK refuses a
+	// certificate source alongside a supplied client.
 	containerOpts := o.container
 	if spec.impersonate != "" {
+		base, _, err := htransport.NewClient(ctx, append(slices.Clone(o.transport), option.WithoutAuthentication())...)
+		if err != nil {
+			return nil, fmt.Errorf("building the GKE API transport: %w", err)
+		}
 		containerOpts = append(slices.Clone(containerOpts), option.WithHTTPClient(&http.Client{
-			Transport: &oauth2.Transport{Source: ts, Base: http.DefaultTransport},
+			Transport: &oauth2.Transport{Source: ts, Base: base.Transport},
 		}))
 	}
 	svc, err := container.NewService(ctx, containerOpts...)
