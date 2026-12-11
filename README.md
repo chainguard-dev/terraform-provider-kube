@@ -77,6 +77,8 @@ Helm puts the release namespace on the request at install time, so rendered docu
 
 A field the manifest sets to the value it already has is then shared with the manager that set it, such as `helm`, rather than taken over. If the manifest later drops that field, the field stays for as long as the other manager still claims it.
 
+An import of a `Secret`, in any group and however the kind is cased, is refused before the provider sends any request. Reading an imported object gets the whole live object, data included, and an import ID can be computed where no review sees it. Create a Secret from a manifest instead.
+
 ## Development
 
 ```bash

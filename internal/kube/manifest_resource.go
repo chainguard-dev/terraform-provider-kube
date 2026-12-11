@@ -508,10 +508,22 @@ func (r *manifestResource) Delete(ctx context.Context, req resource.DeleteReques
 // object's identity. Read then checks the object exists, and the next plan
 // shows the manifest's fields as an update, because applying adds them to the
 // resource's field manager.
+//
+// It refuses a Secret, in any group and however the kind is cased, before any
+// request: Read gets the whole live object before projecting it onto the
+// stored identity, so importing a Secret would bring its data into the plan
+// process, and the import ID, unlike the manifest, may be computed where no
+// review sees it. A Secret is created, not imported. Callers that let
+// configurations adopt objects with import blocks rely on this to keep a
+// Secret's data out of their plans.
 func (r *manifestResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	cluster, obj, err := parseID(req.ID)
 	if err != nil {
 		resp.Diagnostics.AddError("Invalid import ID", err.Error())
+		return
+	}
+	if kind, _ := obj["kind"].(string); strings.EqualFold(kind, "Secret") {
+		resp.Diagnostics.AddError("Import of a Secret refused", fmt.Sprintf("%q names a Secret. Importing reads the live object, data included, so kube_manifest refuses it; create the Secret from a manifest instead.", req.ID))
 		return
 	}
 	manifest, err := fromAny(obj)

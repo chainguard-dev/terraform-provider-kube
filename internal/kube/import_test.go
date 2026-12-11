@@ -10,7 +10,53 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
+
+// TestImportStateRefusesSecrets calls ImportState as Terraform does, with no
+// cluster configured: a refusal here happens before Read, the first call that
+// reaches the API server.
+func TestImportStateRefusesSecrets(t *testing.T) {
+	r := &manifestResource{}
+	var schema resource.SchemaResponse
+	r.Schema(t.Context(), resource.SchemaRequest{}, &schema)
+	tests := []struct {
+		id      string
+		refused bool
+	}{
+		{id: "c/v1/Secret/ns/creds", refused: true},
+		{id: "c/v1/secret/ns/creds", refused: true},
+		{id: "c/v1/SECRET/ns/creds", refused: true},
+		// Another group's Secret kind is refused too: the kind alone decides.
+		{id: "c/example.com/v1/Secret/ns/creds", refused: true},
+		{id: "c/v1/ConfigMap/ns/settings"},
+		{id: "c/apiextensions.k8s.io/v1/CustomResourceDefinition//secretstores.external-secrets.io"},
+		{id: "c/external-secrets.io/v1/SecretStore/ns/store"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.id, func(t *testing.T) {
+			resp := &resource.ImportStateResponse{State: tfsdk.State{
+				Schema: schema.Schema,
+				Raw:    tftypes.NewValue(schema.Schema.Type().TerraformType(t.Context()), nil),
+			}}
+			r.ImportState(t.Context(), resource.ImportStateRequest{ID: tc.id}, resp)
+			refused := false
+			for _, d := range resp.Diagnostics.Errors() {
+				if d.Summary() == "Import of a Secret refused" {
+					refused = true
+				}
+			}
+			if refused != tc.refused {
+				t.Fatalf("refused: got = %v, want = %v (diagnostics: %v)", refused, tc.refused, resp.Diagnostics)
+			}
+			if !tc.refused && resp.Diagnostics.HasError() {
+				t.Fatalf("unexpected errors: %v", resp.Diagnostics)
+			}
+		})
+	}
+}
 
 func TestParseID(t *testing.T) {
 	tests := []struct {
