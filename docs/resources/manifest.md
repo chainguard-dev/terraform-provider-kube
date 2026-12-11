@@ -67,6 +67,7 @@ resource "kube_manifest" "web" {
 ### Read-Only
 
 - `id` (String) cluster/apiVersion/kind/namespace/name of the object.
+- `uid` (String) metadata.uid of the live object. It changes only when the object is created again, here or out of band, so it ties a reference to this one incarnation, such as an IAM binding for a Kubernetes service account.
 
 <a id="nestedatt--wait"></a>
 ### Nested Schema for `wait`

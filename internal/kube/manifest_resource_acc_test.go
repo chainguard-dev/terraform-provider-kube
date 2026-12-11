@@ -28,6 +28,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/statecheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
+	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
@@ -1137,6 +1138,7 @@ import {
 				checkConfigMapData(t, name, map[string]string{"a": "1", "b": "2"}),
 				checkOwnedFields(t, name, map[string][]string{"terraform-kube": {"a"}, "helm": {"a", "b"}}),
 				resource.TestCheckResourceAttr("kube_manifest.test", "id", "test/v1/ConfigMap/default/"+name),
+				checkUID(t, name, new(string)),
 			),
 		}},
 	})
@@ -1845,6 +1847,94 @@ resource "kube_manifest" "test" {
 }
 `, acctest.RandomWithPrefix("cm")),
 			ExpectError: literal("Unknown cluster configuration"),
+		}},
+	})
+}
+
+// uidConfig is a ConfigMap and a resource replaced whenever its uid changes,
+// as an IAM binding for a service account's uid would be.
+func uidConfig(name, data string) string {
+	return configMapConfig(name, "", data) + `
+resource "terraform_data" "binding" {
+  triggers_replace = kube_manifest.test.uid
+}
+`
+}
+
+// checkUID compares the uid attribute with the live ConfigMap's
+// metadata.uid, and records it in uid.
+func checkUID(t *testing.T, name string, uid *string) resource.TestCheckFunc {
+	return func(s *terraform.State) error {
+		cm, err := clientset(t).CoreV1().ConfigMaps("default").Get(t.Context(), name, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		*uid = string(cm.UID)
+		return resource.TestCheckResourceAttr("kube_manifest.test", "uid", *uid)(s)
+	}
+}
+
+func TestAccManifestUID(t *testing.T) {
+	skipUnlessAcc(t)
+	before, after := acctest.RandomWithPrefix("cm"), acctest.RandomWithPrefix("cm")
+	var created, recreated, renamed string
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: providerFactories(),
+		CheckDestroy:             checkConfigMapGone(t, after),
+		Steps: []resource.TestStep{{
+			Config: uidConfig(before, `{ a = "1" }`),
+			Check:  checkUID(t, before, &created),
+		}, {
+			// An in-place update keeps the object, so the uid is known in the
+			// plan and nothing that depends on it changes.
+			Config: uidConfig(before, `{ a = "2" }`),
+			ConfigPlanChecks: resource.ConfigPlanChecks{
+				PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction("kube_manifest.test", plancheck.ResourceActionUpdate),
+					plancheck.ExpectResourceAction("terraform_data.binding", plancheck.ResourceActionNoop),
+				},
+			},
+			Check: func(s *terraform.State) error {
+				return resource.TestCheckResourceAttrPtr("kube_manifest.test", "uid", &created)(s)
+			},
+		}, {
+			// Recreated out of band: the refresh reads the new uid, which
+			// replaces what depends on it.
+			PreConfig: func() {
+				cms := clientset(t).CoreV1().ConfigMaps("default")
+				if err := cms.Delete(t.Context(), before, metav1.DeleteOptions{}); err != nil {
+					t.Fatalf("deleting %s: %v", before, err)
+				}
+				applyAs(t, "terraform-kube", before, map[string]string{"a": "2"})
+			},
+			Config: uidConfig(before, `{ a = "2" }`),
+			ConfigPlanChecks: resource.ConfigPlanChecks{
+				PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction("kube_manifest.test", plancheck.ResourceActionNoop),
+					plancheck.ExpectResourceAction("terraform_data.binding", plancheck.ResourceActionReplace),
+				},
+			},
+			Check: resource.ComposeTestCheckFunc(
+				checkUID(t, before, &recreated),
+				func(*terraform.State) error {
+					if recreated == created {
+						return fmt.Errorf("uid %s didn't change when the object was recreated", created)
+					}
+					return nil
+				},
+			),
+		}, {
+			// A replace creates a new object, whose uid is only known after
+			// apply.
+			Config: uidConfig(after, `{ a = "2" }`),
+			ConfigPlanChecks: resource.ConfigPlanChecks{
+				PreApply: []plancheck.PlanCheck{
+					plancheck.ExpectResourceAction("kube_manifest.test", plancheck.ResourceActionReplace),
+					plancheck.ExpectUnknownValue("kube_manifest.test", tfjsonpath.New("uid")),
+					plancheck.ExpectResourceAction("terraform_data.binding", plancheck.ResourceActionReplace),
+				},
+			},
+			Check: checkUID(t, after, &renamed),
 		}},
 	})
 }
