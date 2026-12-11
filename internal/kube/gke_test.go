@@ -51,6 +51,8 @@ func TestConnectGKE(t *testing.T) {
 		impersonate string
 		// quotaProject is the ADC file's quota_project_id, empty for none.
 		quotaProject string
+		// envQuotaProject is GOOGLE_CLOUD_QUOTA_PROJECT, empty for unset.
+		envQuotaProject string
 		// wantQuotaProject is the X-Goog-User-Project the GKE API must get.
 		wantQuotaProject string
 		// iamStatus is the IAM Credentials API's answer, 0 for 200.
@@ -91,6 +93,30 @@ func TestConnectGKE(t *testing.T) {
 		impersonate:  planAccount,
 		quotaProject: "billing-p",
 		status:       http.StatusOK,
+		cluster: map[string]any{
+			"endpoint":   "203.0.113.10",
+			"masterAuth": masterAuth,
+		},
+		wantHost: "https://203.0.113.10",
+		wantCA:   ca,
+	}, {
+		// A runner's quota project in the environment reaches the ambient
+		// lookup and is kept from the impersonated one, below.
+		name:             "ambient credentials with a quota project in the environment",
+		envQuotaProject:  "env-billing-p",
+		wantQuotaProject: "env-billing-p",
+		status:           http.StatusOK,
+		cluster: map[string]any{
+			"endpoint":   "203.0.113.10",
+			"masterAuth": masterAuth,
+		},
+		wantHost: "https://203.0.113.10",
+		wantCA:   ca,
+	}, {
+		name:            "as a service account, with a quota project in the environment",
+		impersonate:     planAccount,
+		envQuotaProject: "env-billing-p",
+		status:          http.StatusOK,
 		cluster: map[string]any{
 			"endpoint":   "203.0.113.10",
 			"masterAuth": masterAuth,
@@ -215,8 +241,9 @@ func TestConnectGKE(t *testing.T) {
 			}))
 			t.Cleanup(srv.Close)
 			t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", writeServiceAccountKey(t, srv.URL+"/token", tc.quotaProject))
-			// The environment's quota project would override the ADC file's.
-			t.Setenv("GOOGLE_CLOUD_QUOTA_PROJECT", "")
+			// Set in every case, so the runner's own value never leaks in; it
+			// overrides the ADC file's.
+			t.Setenv("GOOGLE_CLOUD_QUOTA_PROJECT", tc.envQuotaProject)
 			fake, err := url.Parse(srv.URL)
 			if err != nil {
 				t.Fatal(err)

@@ -172,13 +172,18 @@ func connectGKE(ctx context.Context, spec clusterSpec, o gkeClientOptions) (*res
 
 	// Without impersonation the GKE API client finds the ambient credentials
 	// itself, so it keeps what they carry besides a token, such as an ADC
-	// file's quota_project_id: a token source alone would drop it. With
+	// file's quota_project_id or GOOGLE_CLOUD_QUOTA_PROJECT. With
 	// impersonation the impersonated account both describes and calls the
 	// cluster, and no quota project is sent, since that account may not be
-	// allowed to bill the ambient one's.
+	// allowed to bill the ambient one's. The client gets an HTTP client of
+	// its own for that: given only a token source, the SDK still adds the
+	// environment's quota project, and an empty WithQuotaProject falls back
+	// to it too, but it sends a supplied client's requests as they are.
 	containerOpts := o.container
 	if spec.impersonate != "" {
-		containerOpts = append(slices.Clone(containerOpts), option.WithTokenSource(ts))
+		containerOpts = append(slices.Clone(containerOpts), option.WithHTTPClient(&http.Client{
+			Transport: &oauth2.Transport{Source: ts, Base: http.DefaultTransport},
+		}))
 	}
 	svc, err := container.NewService(ctx, containerOpts...)
 	if err != nil {
