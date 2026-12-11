@@ -147,12 +147,20 @@ func (r *manifestResource) Configure(_ context.Context, req resource.ConfigureRe
 	r.clusters = set
 }
 
-// ValidateConfig checks the wait attribute: exactly one kind of wait, and a
-// partial rollout wait only on a Deployment.
+// ValidateConfig refuses a Secret (see isSecret) and checks the wait
+// attribute: exactly one kind of wait, and a partial rollout wait only on a
+// Deployment.
 func (r *manifestResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
 	var config manifestModel
 	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
-	if resp.Diagnostics.HasError() || config.Wait.IsNull() || config.Wait.IsUnknown() {
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if isSecret(config.Manifest) {
+		resp.Diagnostics.AddAttributeError(path.Root("manifest"), secretRefusedSummary, secretRefusedDetail)
+		return
+	}
+	if config.Wait.IsNull() || config.Wait.IsUnknown() {
 		return
 	}
 	var w waitModel
@@ -195,6 +203,10 @@ func (r *manifestResource) ModifyPlan(ctx context.Context, req resource.ModifyPl
 	var plan manifestModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
 	if resp.Diagnostics.HasError() {
+		return
+	}
+	if isSecret(plan.Manifest) {
+		resp.Diagnostics.AddAttributeError(path.Root("manifest"), secretRefusedSummary, secretRefusedDetail)
 		return
 	}
 
@@ -361,6 +373,11 @@ func (r *manifestResource) Create(ctx context.Context, req resource.CreateReques
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	// A kind only known at apply reaches here unchecked by ModifyPlan.
+	if isSecret(plan.Manifest) {
+		resp.Diagnostics.AddError(secretRefusedSummary, secretRefusedDetail)
+		return
+	}
 	if err := r.mustNotExist(ctx, &plan); err != nil {
 		resp.Diagnostics.AddError("Creating object", err.Error())
 		return
@@ -383,6 +400,10 @@ func (r *manifestResource) Update(ctx context.Context, req resource.UpdateReques
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	if resp.Diagnostics.HasError() {
+		return
+	}
+	if isSecret(plan.Manifest) || isSecret(state.Manifest) {
+		resp.Diagnostics.AddError(secretRefusedSummary, secretRefusedDetail)
 		return
 	}
 	// ModifyPlan replaces on any identity change, so this only guards against
@@ -413,6 +434,12 @@ func (r *manifestResource) Read(ctx context.Context, req resource.ReadRequest, r
 	var state manifestModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	if resp.Diagnostics.HasError() {
+		return
+	}
+	// State an earlier release wrote may hold a Secret. Its refresh would GET
+	// the data, so it fails until the Secret leaves state.
+	if isSecret(state.Manifest) {
+		resp.Diagnostics.AddError(secretRefusedSummary, secretRefusedDetail)
 		return
 	}
 
@@ -478,6 +505,11 @@ func (r *manifestResource) Delete(ctx context.Context, req resource.DeleteReques
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	// Waiting for the deletion GETs the object until it is gone.
+	if isSecret(state.Manifest) {
+		resp.Diagnostics.AddError(secretRefusedSummary, secretRefusedDetail)
+		return
+	}
 	timeout, err := time.ParseDuration(state.Timeout.ValueString())
 	if err != nil {
 		resp.Diagnostics.AddError("Invalid timeout", err.Error())
@@ -508,10 +540,18 @@ func (r *manifestResource) Delete(ctx context.Context, req resource.DeleteReques
 // object's identity. Read then checks the object exists, and the next plan
 // shows the manifest's fields as an update, because applying adds them to the
 // resource's field manager.
+//
+// It refuses a Secret before any request, as every other operation does (see
+// isSecret). The import ID, unlike the manifest, may be computed where no
+// review sees it.
 func (r *manifestResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	cluster, obj, err := parseID(req.ID)
 	if err != nil {
 		resp.Diagnostics.AddError("Invalid import ID", err.Error())
+		return
+	}
+	if kind, _ := obj["kind"].(string); strings.EqualFold(kind, "Secret") {
+		resp.Diagnostics.AddError(secretRefusedSummary, fmt.Sprintf("%q names a Secret. %s", req.ID, secretRefusedDetail))
 		return
 	}
 	manifest, err := fromAny(obj)
@@ -793,4 +833,24 @@ func unwrapDynamic(v attr.Value) attr.Value {
 		}
 		v = d.UnderlyingValue()
 	}
+}
+
+// kube_manifest manages no Secret. Every operation refuses one before it
+// sends any request: Read GETs the whole live object before projecting it
+// onto the manifest's fields, so a Secret's data, including values a
+// controller such as External Secrets writes after apply, would reach the
+// plan process and the projected fields would reach plan and state. The plan
+// and apply paths and Delete's wait read the object too. Callers that keep
+// credentials out of their plans rely on this for any configuration that
+// uses kube_manifest, whatever identity plans it.
+const (
+	secretRefusedSummary = "kube_manifest refuses Secrets"
+	secretRefusedDetail  = "kube_manifest never manages a Secret, because reading one would bring its data into the plan. Manage the Secret another way, such as with External Secrets. If an earlier release left one in state, remove it from state with terraform state rm; the Secret itself stays in the cluster."
+)
+
+// isSecret reports whether a manifest's kind is known and is Secret, in any
+// group and however it is cased.
+func isSecret(manifest attr.Value) bool {
+	kind, known := stringAt(manifest, "kind")
+	return known && strings.EqualFold(kind, "Secret")
 }

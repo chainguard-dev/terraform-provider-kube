@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"regexp"
@@ -1169,6 +1170,129 @@ func checkOwnedFields(t *testing.T, name string, want map[string][]string) resou
 		}
 		return nil
 	}
+}
+
+// requestLog records the path of every request the provider sends.
+type requestLog struct {
+	mu    sync.Mutex
+	paths []string
+}
+
+func (l *requestLog) secretPaths() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var out []string
+	for _, p := range l.paths {
+		if strings.Contains(p, "/secrets") {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// recordingFactories serve the real provider like providerFactories, with
+// every request it sends recorded in log.
+func recordingFactories(log *requestLog) map[string]func() (tfprotov6.ProviderServer, error) {
+	return map[string]func() (tfprotov6.ProviderServer, error){
+		"kube": providerserver.NewProtocol6WithError(&kubeProvider{
+			connect: func(context.Context, clusterSpec) (*rest.Config, error) {
+				cfg := rest.CopyConfig(testConfig)
+				cfg.Wrap(func(rt http.RoundTripper) http.RoundTripper {
+					return roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+						log.mu.Lock()
+						log.paths = append(log.paths, req.URL.Path)
+						log.mu.Unlock()
+						return rt.RoundTrip(req)
+					})
+				})
+				return cfg, nil
+			},
+		}),
+	}
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+// TestAccManifestRefusesSecretBeforeRequest plans a Secret manifest and then
+// imports a Secret ID into a ConfigMap manifest, and checks that neither sent
+// a request for a Secret, before importing the ConfigMap the same way.
+func TestAccManifestRefusesSecretBeforeRequest(t *testing.T) {
+	skipUnlessAcc(t)
+	name := acctest.RandomWithPrefix("cm")
+	secret := acctest.RandomWithPrefix("creds")
+	if _, err := clientset(t).CoreV1().Secrets("default").Create(t.Context(), &corev1.Secret{
+		Name:       secret,
+		Namespace:  "default",
+		StringData: map[string]string{"token": "do-not-read"},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("creating the Secret: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = clientset(t).CoreV1().Secrets("default").Delete(context.Background(), secret, metav1.DeleteOptions{})
+	})
+	// The import ID is an expression, as in a configuration that derives it
+	// from a module output, not a literal. The testing framework can't read
+	// state for a for_each instance, so the resource and import are single.
+	computed := func(id string) string {
+		return providerConfig + fmt.Sprintf(`
+locals {
+  ids = { adopt = %q }
+}
+
+resource "kube_manifest" "test" {
+  cluster  = "test"
+  manifest = {
+    apiVersion = "v1"
+    kind       = "ConfigMap"
+    metadata   = { name = %q, namespace = "default" }
+    data       = { a = "1" }
+  }
+}
+
+import {
+  to = kube_manifest.test
+  id = local.ids["adopt"]
+}
+`, id, name)
+	}
+	log := &requestLog{}
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: recordingFactories(log),
+		CheckDestroy:             checkConfigMapGone(t, name),
+		Steps: []resource.TestStep{{
+			// A manifest naming the existing Secret, as a configuration that
+			// lets a controller fill in its data would.
+			Config: providerConfig + fmt.Sprintf(`
+resource "kube_manifest" "secret" {
+  cluster  = "test"
+  manifest = {
+    apiVersion = "v1"
+    kind       = "Secret"
+    metadata   = { name = %q, namespace = "default" }
+    data       = { token = "" }
+  }
+}
+`, secret),
+			ExpectError: literal(secretRefusedSummary),
+		}, {
+			PreConfig:   func() { applyAs(t, "helm", name, map[string]string{"a": "1"}) },
+			Config:      computed("test/v1/Secret/default/" + secret),
+			ExpectError: literal(secretRefusedSummary),
+		}, {
+			PreConfig: func() {
+				if got := log.secretPaths(); len(got) != 0 {
+					t.Fatalf("the refused import sent requests for Secrets: %v", got)
+				}
+			},
+			Config: computed("test/v1/ConfigMap/default/" + name),
+			ConfigPlanChecks: resource.ConfigPlanChecks{
+				PreApply: []plancheck.PlanCheck{plancheck.ExpectResourceAction("kube_manifest.test", plancheck.ResourceActionUpdate)},
+			},
+			Check: checkConfigMapData(t, name, map[string]string{"a": "1"}),
+		}},
+	})
 }
 
 func TestAccManifestImportRefusesMissingObject(t *testing.T) {

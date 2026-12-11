@@ -42,6 +42,7 @@ A cluster key must stay in the map until every resource on it is destroyed. If t
 
 ## How kube_manifest applies objects
 
+- `kube_manifest` never manages a `Secret`, in any group and however the kind is cased. Every operation refuses one before it sends any request: reading an object gets the whole live object, data included, even values a controller such as External Secrets writes after apply, so a configuration that keeps credentials out of its plans can rely on `kube_manifest` never reading one. Manage Secrets another way. A Secret an earlier release left in state fails its refresh; remove it with `terraform state rm`, which leaves the Secret in the cluster.
 - Creating an object that already exists fails, rather than taking it over from whoever manages it. Import it, or add a `moved` block when only a `for_each` key changed.
 - Every apply is a server-side apply under the field manager `terraform-kube`. Fields the manifest stops setting are removed. Fields other managers own, such as an autoscaler's `spec.replicas`, are left alone and aren't drift.
 - With `force_conflicts` (the default), a field another manager set to a different value is taken over. Turn it off to fail instead.
@@ -69,13 +70,15 @@ resource "kube_manifest" "tetragon" {
 
 Helm puts the release namespace on the request at install time, so rendered documents carry `metadata.namespace` only where the chart templates it. `default_namespace` fills that in for namespaced kinds, as `kubectl --namespace` does, and cluster-scoped kinds ignore it.
 
-`provider::kube::manifests` keys each object `kind/namespace/name`, with an empty namespace when a document sets none. Charts that create Secrets from generated values, or rely on `lookup` or hooks, need more than this.
+`provider::kube::manifests` keys each object `kind/namespace/name`, with an empty namespace when a document sets none. A chart that renders a Secret fails the plan, since `kube_manifest` refuses Secrets; turn the Secret off in the chart's values or manage it another way. Charts that rely on `lookup` or hooks need more than this.
 
 ## Importing objects
 
 `terraform import` and `import` blocks take the form of the `id` attribute, `cluster/apiVersion/kind/namespace/name`, with an empty namespace for cluster-scoped objects. The first plan after an import shows the manifest's fields as an update, because applying adds them to `terraform-kube`.
 
 A field the manifest sets to the value it already has is then shared with the manager that set it, such as `helm`, rather than taken over. If the manifest later drops that field, the field stays for as long as the other manager still claims it.
+
+An import ID that names a `Secret` is refused before any request, whatever the receiving manifest declares, as every other operation on a Secret is.
 
 ## Development
 
