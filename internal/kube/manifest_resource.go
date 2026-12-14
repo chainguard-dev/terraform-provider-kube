@@ -58,6 +58,7 @@ type manifestResource struct {
 
 type manifestModel struct {
 	ID               types.String  `tfsdk:"id"`
+	UID              types.String  `tfsdk:"uid"`
 	Cluster          types.String  `tfsdk:"cluster"`
 	Manifest         types.Dynamic `tfsdk:"manifest"`
 	Wait             types.Object  `tfsdk:"wait"`
@@ -88,6 +89,11 @@ func (r *manifestResource) Schema(_ context.Context, _ resource.SchemaRequest, r
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Description:   "cluster/apiVersion/kind/namespace/name of the object.",
+				Computed:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+			},
+			"uid": schema.StringAttribute{
+				Description:   "metadata.uid of the live object. It changes only when the object is created again, here or out of band, so it ties a reference to this one incarnation, such as an IAM binding for a Kubernetes service account.",
 				Computed:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
@@ -469,6 +475,7 @@ func (r *manifestResource) Read(ctx context.Context, req resource.ReadRequest, r
 	// The ID names the object as resolved on the cluster, so an import ID
 	// that left the namespace to its default matches what apply reports.
 	state.ID = types.StringValue(state.Cluster.ValueString() + "/" + identity(u))
+	state.UID = types.StringValue(string(live.GetUID()))
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
@@ -521,6 +528,7 @@ func (r *manifestResource) ImportState(ctx context.Context, req resource.ImportS
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &manifestModel{
 		ID:               types.StringValue(req.ID),
+		UID:              types.StringNull(),
 		Cluster:          types.StringValue(cluster),
 		Manifest:         types.DynamicValue(manifest),
 		Wait:             types.ObjectNull(waitAttrTypes),
@@ -551,7 +559,7 @@ func parseID(id string) (string, map[string]any, error) {
 }
 
 // apply writes the planned object with server-side apply and fills in the
-// computed ID.
+// computed ID and UID.
 func (r *manifestResource) apply(ctx context.Context, plan *manifestModel) error {
 	if _, err := time.ParseDuration(plan.Timeout.ValueString()); err != nil {
 		return fmt.Errorf("invalid timeout: %w", err)
@@ -564,10 +572,12 @@ func (r *manifestResource) apply(ctx context.Context, plan *manifestModel) error
 	if err != nil {
 		return err
 	}
-	if _, err := serverSideApply(ctx, ri, u, plan.ForceConflicts.ValueBool(), false); err != nil {
+	applied, err := serverSideApply(ctx, ri, u, plan.ForceConflicts.ValueBool(), false)
+	if err != nil {
 		return fmt.Errorf("server-side apply of %s: %w", identity(u), err)
 	}
 	plan.ID = types.StringValue(plan.Cluster.ValueString() + "/" + identity(u))
+	plan.UID = types.StringValue(string(applied.GetUID()))
 	return nil
 }
 
