@@ -74,7 +74,7 @@ resource "kube_manifest" "web" {
 
 Optional:
 
-- `available_replicas` (Number) Deployments only: wait until this many pods of the new revision are available, or as many as the Deployment has replicas when that is fewer. The rollout carries on after the apply. Needs list permission on the namespace's ReplicaSets.
+- `available_replicas` (Number) Deployments only: wait until this many pods of the new revision are available, or as many as the Deployment has replicas when that is fewer. The rollout carries on after the apply. When the manifest leaves spec.replicas out, so something else such as an autoscaler owns them, the wait scales a Deployment at zero replicas to 1 through the scale subresource, again whenever it drops back to zero during the wait, so the new revision has a pod to prove it starts. Whatever owns the replicas takes over after the apply. A manifest that sets spec.replicas, even to 0, is never scaled. Needs list permission on the namespace's ReplicaSets, and get and update on the Deployment's scale subresource when the manifest leaves spec.replicas out.
 - `ready` (Boolean) Wait until the object reports ready (kstatus Current), which for a Deployment means its whole rollout: every pod of the new revision available and the old ones gone. Must be true when set.
 
 ## Import

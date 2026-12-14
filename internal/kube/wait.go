@@ -64,13 +64,20 @@ func waitReady(ctx context.Context, ri dynamic.ResourceInterface, name string, t
 // waitAvailable polls a Deployment until n pods of its new revision are
 // available, or as many as it has replicas when that is fewer. A full rollout
 // counts as done. It only waits on Deployments, whose Failed never ends the
-// wait (see failedIsFinal).
-func waitAvailable(ctx context.Context, deployments, replicaSets dynamic.ResourceInterface, name string, n int64, timeout time.Duration) error {
+// wait (see failedIsFinal). With scaleFromZero, it sets the replicas to 1
+// whenever they are 0, which would otherwise count as done at once.
+func waitAvailable(ctx context.Context, deployments, replicaSets dynamic.ResourceInterface, name string, n int64, scaleFromZero bool, timeout time.Duration) error {
 	var progress string
 	err := wait.PollUntilContextTimeout(ctx, pollInterval, timeout, true, func(ctx context.Context) (bool, error) {
 		u, err := deployments.Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
 			return false, err
+		}
+		// Whatever scales the Deployment may take it back to 0 before a new
+		// pod is available, so this checks on every poll, not only the first.
+		if replicas, found, _ := unstructured.NestedInt64(u.Object, "spec", "replicas"); scaleFromZero && found && replicas == 0 {
+			progress = "scaling from 0 to 1 replica"
+			return false, scaleToOne(ctx, deployments, name)
 		}
 		res, err := status.Compute(u)
 		if err != nil {
@@ -105,6 +112,36 @@ func waitAvailable(ctx context.Context, deployments, replicaSets dynamic.Resourc
 		return fmt.Errorf("%w (%s)", err, progress)
 	}
 	return err
+}
+
+// scaleToOne sets the Deployment's replicas to 1 through its scale
+// subresource, which leaves the field to whatever else owns it rather than to
+// the manifest. A conflict with another writer, such as an autoscaler, is
+// left to the next poll, which reads the replicas again.
+//
+// It fails rather than skip the scaling when it isn't allowed: a wait that
+// passed at zero would pass a revision that never starts.
+func scaleToOne(ctx context.Context, deployments dynamic.ResourceInterface, name string) error {
+	scale, err := deployments.Get(ctx, name, metav1.GetOptions{}, "scale")
+	if err != nil {
+		return scaleError(err)
+	}
+	if err := unstructured.SetNestedField(scale.Object, int64(1), "spec", "replicas"); err != nil {
+		return fmt.Errorf("setting replicas: %w", err)
+	}
+	if _, err := deployments.Update(ctx, scale, metav1.UpdateOptions{FieldManager: fieldManager}, "scale"); err != nil && !apierrors.IsConflict(err) {
+		return scaleError(err)
+	}
+	return nil
+}
+
+// scaleError explains a failure to scale from zero, naming the permission
+// it takes when that is what's missing.
+func scaleError(err error) error {
+	if apierrors.IsForbidden(err) {
+		return fmt.Errorf("scaling from 0 to 1, as the manifest leaves spec.replicas out, needs get and update on deployments/scale: %w", err)
+	}
+	return fmt.Errorf("scaling from 0 to 1: %w", err)
 }
 
 // newRevisionProgress reports whether n pods of d's new revision are

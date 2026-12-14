@@ -13,8 +13,10 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -496,6 +498,264 @@ func TestAccManifestWaitReadyOutlastsPartialRollout(t *testing.T) {
 		Steps: []resource.TestStep{{
 			Config:      deploymentConfigWaiting(name, "10s", "{ ready = true }", 3),
 			ExpectError: literal("waiting for apps/v1/Deployment/default/" + name),
+		}},
+	})
+}
+
+// scaledDeploymentConfig is a Deployment whose manifest leaves the replicas
+// to something else, running image, with the given wait.
+func scaledDeploymentConfig(name, image, timeout, wait string) string {
+	return providerConfig + fmt.Sprintf(`
+resource "kube_manifest" "test" {
+  cluster = "test"
+  wait    = %[4]s
+  timeout = %[3]q
+  manifest = {
+    apiVersion = "apps/v1"
+    kind       = "Deployment"
+    metadata   = { name = %[1]q, namespace = "default" }
+    spec = {
+      selector = { matchLabels = { app = %[1]q } }
+      template = {
+        metadata = { labels = { app = %[1]q } }
+        spec     = { containers = [{ name = "app", image = %[2]q }] }
+      }
+    }
+  }
+}
+`, name, image, timeout, wait)
+}
+
+// autoscaleToZero scales the named Deployment to zero through its scale
+// subresource, as an autoscaler would.
+func autoscaleToZero(t *testing.T, name string) {
+	t.Helper()
+	deployments := clientset(t).AppsV1().Deployments("default")
+	sc, err := deployments.GetScale(t.Context(), name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("GetScale: %v", err)
+	}
+	sc.Spec.Replicas = 0
+	if _, err := deployments.UpdateScale(t.Context(), name, sc, metav1.UpdateOptions{FieldManager: "autoscaler"}); err != nil {
+		t.Fatalf("UpdateScale: %v", err)
+	}
+}
+
+// scaledRollout says how rollOutScaled plays the Deployment controller and
+// the autoscaler that owns the Deployment's replicas.
+type scaledRollout struct {
+	// available makes each new revision's pod available.
+	available bool
+	// undo, once armed, scales the Deployment back to 0 the first time it is
+	// above 0, before any new pod is available, as an autoscaler whose
+	// cooldown ran out would.
+	undo   bool
+	armed  atomic.Bool
+	undone atomic.Bool
+}
+
+// rollOutScaled plays the Deployment controller for the named Deployment:
+// each generation it observes gets a ReplicaSet of the new revision with the
+// Deployment's replicas, and, at zero replicas, nothing to wait for.
+func rollOutScaled(t *testing.T, name string, r *scaledRollout) {
+	apps := clientset(t).AppsV1()
+	deployments, replicaSets := apps.Deployments("default"), apps.ReplicaSets("default")
+	var wg sync.WaitGroup
+	t.Cleanup(wg.Wait)
+	wg.Go(func() {
+		ctx := t.Context()
+		for ctx.Err() == nil {
+			// Errors, such as a conflict with the provider, retry on the next
+			// tick.
+			if d, err := deployments.Get(ctx, name, metav1.GetOptions{}); err == nil && d.Status.ObservedGeneration != d.Generation {
+				replicas := *d.Spec.Replicas
+				if replicas > 0 && r.undo && r.armed.Load() && !r.undone.Load() {
+					if sc, err := deployments.GetScale(ctx, name, metav1.GetOptions{}); err == nil {
+						sc.Spec.Replicas = 0
+						if _, err := deployments.UpdateScale(ctx, name, sc, metav1.UpdateOptions{FieldManager: "autoscaler"}); err == nil {
+							r.undone.Store(true)
+						}
+					}
+				} else {
+					_ = observeScaled(ctx, deployments, replicaSets, d, r.available)
+				}
+			}
+			select {
+			case <-ctx.Done():
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+	})
+}
+
+// observeScaled reports d's generation observed, with a ReplicaSet of the new
+// revision holding d's replicas, whose pods are all available or none.
+func observeScaled(ctx context.Context, deployments appsv1client.DeploymentInterface, replicaSets appsv1client.ReplicaSetInterface, d *appsv1.Deployment, available bool) error {
+	replicas := *d.Spec.Replicas
+	d.Status = appsv1.DeploymentStatus{ObservedGeneration: d.Generation}
+	if replicas > 0 {
+		revision := strconv.FormatInt(d.Generation, 10)
+		rs, err := replicaSets.Create(ctx, &appsv1.ReplicaSet{
+			Name:            d.Name + "-" + revision,
+			Namespace:       d.Namespace,
+			Labels:          d.Spec.Template.Labels,
+			Annotations:     map[string]string{revisionAnnotation: revision},
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(d, appsv1.SchemeGroupVersion.WithKind("Deployment"))},
+			Spec:            appsv1.ReplicaSetSpec{Replicas: d.Spec.Replicas, Selector: d.Spec.Selector, Template: d.Spec.Template},
+		}, metav1.CreateOptions{})
+		if err != nil {
+			return err
+		}
+		var ready int32
+		if available {
+			ready = replicas
+		}
+		rs.Status = appsv1.ReplicaSetStatus{Replicas: replicas, ReadyReplicas: ready, AvailableReplicas: ready, ObservedGeneration: rs.Generation}
+		if _, err := replicaSets.UpdateStatus(ctx, rs, metav1.UpdateOptions{}); err != nil {
+			return err
+		}
+		d.Status.Replicas, d.Status.UpdatedReplicas, d.Status.ReadyReplicas, d.Status.AvailableReplicas = replicas, replicas, ready, ready
+		d.Status.Conditions = []appsv1.DeploymentCondition{progressing}
+	}
+	_, err := deployments.UpdateStatus(ctx, d, metav1.UpdateOptions{})
+	return err
+}
+
+// checkReplicas checks the named Deployment's replicas, and that the
+// provider's apply doesn't own them, so the next apply leaves them be.
+func checkReplicas(t *testing.T, name string, want int32) resource.TestCheckFunc {
+	return func(*terraform.State) error {
+		d, err := clientset(t).AppsV1().Deployments("default").Get(t.Context(), name, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		if got := *d.Spec.Replicas; got != want {
+			return fmt.Errorf("replicas: got = %d, want = %d", got, want)
+		}
+		for _, mf := range d.ManagedFields {
+			if mf.Manager == fieldManager && mf.Operation == metav1.ManagedFieldsOperationApply && strings.Contains(string(mf.FieldsV1.GetRawBytes()), `"f:replicas"`) {
+				return fmt.Errorf("the apply owns spec.replicas: %s", mf.FieldsV1.GetRawBytes())
+			}
+		}
+		return nil
+	}
+}
+
+// TestAccManifestWaitScaleFromZero rolls out a new revision of a Deployment
+// an autoscaler has scaled to zero, with a manifest that leaves the replicas
+// out: the wait scales it to 1 and waits for the new pod. The next plan is
+// empty, as the replicas aren't the manifest's.
+func TestAccManifestWaitScaleFromZero(t *testing.T) {
+	skipUnlessAcc(t)
+	name := acctest.RandomWithPrefix("deploy")
+	rollOutScaled(t, name, &scaledRollout{available: true})
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: providerFactories(),
+		Steps: []resource.TestStep{{
+			Config: scaledDeploymentConfig(name, "example.invalid/app:1", "1m", "{ available_replicas = 1 }"),
+			Check:  checkReplicas(t, name, 1),
+		}, {
+			PreConfig: func() { autoscaleToZero(t, name) },
+			Config:    scaledDeploymentConfig(name, "example.invalid/app:2", "1m", "{ available_replicas = 1 }"),
+			Check:     checkReplicas(t, name, 1),
+		}},
+	})
+}
+
+// TestAccManifestWaitScaleFromZeroForbidden scales from zero as a user who
+// may not use the scale subresource: the apply fails and names the
+// permission, rather than pass a revision it never saw start.
+func TestAccManifestWaitScaleFromZeroForbidden(t *testing.T) {
+	skipUnlessAcc(t)
+	name := acctest.RandomWithPrefix("deploy")
+	rollOutScaled(t, name, &scaledRollout{available: true})
+	all := []string{"get", "list", "watch", "create", "update", "patch", "delete"}
+	noScale := connectAs(userWithRules(t,
+		rbacv1.PolicyRule{APIGroups: []string{"apps"}, Resources: []string{"deployments", "replicasets"}, Verbs: all},
+	))
+	resource.Test(t, resource.TestCase{
+		CheckDestroy: checkDeploymentGone(t, name),
+		Steps: []resource.TestStep{{
+			ProtoV6ProviderFactories: providerFactories(),
+			Config:                   scaledDeploymentConfig(name, "example.invalid/app:1", "1m", "{ available_replicas = 1 }"),
+		}, {
+			PreConfig:                func() { autoscaleToZero(t, name) },
+			ProtoV6ProviderFactories: noScale,
+			Config:                   scaledDeploymentConfig(name, "example.invalid/app:2", "1m", "{ available_replicas = 1 }"),
+			ExpectError:              regexp.MustCompile(`needs\s+get\s+and\s+update\s+on\s+deployments/scale`),
+		}},
+	})
+}
+
+// TestAccManifestWaitKeepsSetZeroReplicas applies a manifest that sets
+// replicas to 0: the wait has nothing to wait for and leaves them at 0.
+func TestAccManifestWaitKeepsSetZeroReplicas(t *testing.T) {
+	skipUnlessAcc(t)
+	name := acctest.RandomWithPrefix("deploy")
+	rollOutScaled(t, name, &scaledRollout{available: true})
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: providerFactories(),
+		Steps: []resource.TestStep{{
+			Config: deploymentConfigWaiting(name, "1m", "{ available_replicas = 1 }", 0),
+			Check: func(*terraform.State) error {
+				d, err := clientset(t).AppsV1().Deployments("default").Get(t.Context(), name, metav1.GetOptions{})
+				if err != nil {
+					return err
+				}
+				if got := *d.Spec.Replicas; got != 0 {
+					return fmt.Errorf("replicas: got = %d, want = 0", got)
+				}
+				return nil
+			},
+		}},
+	})
+}
+
+// TestAccManifestWaitScaleFromZeroAgain has the autoscaler scale the
+// Deployment back to zero before its new pod is available: the wait scales it
+// up again rather than count zero replicas as done.
+func TestAccManifestWaitScaleFromZeroAgain(t *testing.T) {
+	skipUnlessAcc(t)
+	name := acctest.RandomWithPrefix("deploy")
+	r := &scaledRollout{available: true, undo: true}
+	rollOutScaled(t, name, r)
+	wait := "{ available_replicas = 1 }"
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: providerFactories(),
+		Steps: []resource.TestStep{{
+			Config: scaledDeploymentConfig(name, "example.invalid/app:1", "1m", wait),
+		}, {
+			PreConfig: func() {
+				autoscaleToZero(t, name)
+				r.armed.Store(true)
+			},
+			Config: scaledDeploymentConfig(name, "example.invalid/app:2", "1m", wait),
+			Check: resource.ComposeTestCheckFunc(checkReplicas(t, name, 1), func(*terraform.State) error {
+				if !r.undone.Load() {
+					return errors.New("the autoscaler never scaled the Deployment back to zero")
+				}
+				return nil
+			}),
+		}},
+	})
+}
+
+// TestAccManifestWaitScaleFromZeroTimesOut rolls out a revision whose pod
+// never becomes available, from zero replicas: the apply fails at its timeout
+// and says what it was waiting for.
+func TestAccManifestWaitScaleFromZeroTimesOut(t *testing.T) {
+	skipUnlessAcc(t)
+	name := acctest.RandomWithPrefix("deploy")
+	rollOutScaled(t, name, &scaledRollout{})
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: providerFactories(),
+		CheckDestroy:             checkDeploymentGone(t, name),
+		Steps: []resource.TestStep{{
+			Config: scaledDeploymentConfig(name, "example.invalid/app:1", "1m", "null"),
+		}, {
+			PreConfig:   func() { autoscaleToZero(t, name) },
+			Config:      scaledDeploymentConfig(name, "example.invalid/app:2", "5s", "{ available_replicas = 1 }"),
+			ExpectError: regexp.MustCompile(`0 of 1 pods\s+of\s+the\s+new\s+revision\s+available`),
 		}},
 	})
 }
@@ -1019,6 +1279,12 @@ func reader(t *testing.T) *rest.Config {
 // such as view have no rules, and the test binds its own.
 func userWith(t *testing.T, verbs ...string) *rest.Config {
 	t.Helper()
+	return userWithRules(t, rbacv1.PolicyRule{APIGroups: []string{"*"}, Resources: []string{"*"}, Verbs: verbs})
+}
+
+// userWithRules adds a user whose cluster role holds rules.
+func userWithRules(t *testing.T, rules ...rbacv1.PolicyRule) *rest.Config {
+	t.Helper()
 	name := acctest.RandomWithPrefix("user")
 	user, err := testEnv.ControlPlane.AddUser(envtest.User{Name: name}, testConfig)
 	if err != nil {
@@ -1026,7 +1292,7 @@ func userWith(t *testing.T, verbs ...string) *rest.Config {
 	}
 	role := &rbacv1.ClusterRole{
 		Name:  name,
-		Rules: []rbacv1.PolicyRule{{APIGroups: []string{"*"}, Resources: []string{"*"}, Verbs: verbs}},
+		Rules: rules,
 	}
 	binding := &rbacv1.ClusterRoleBinding{
 		Name:     name,

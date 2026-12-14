@@ -115,7 +115,7 @@ func (r *manifestResource) Schema(_ context.Context, _ resource.SchemaRequest, r
 						Optional:    true,
 					},
 					"available_replicas": schema.Int64Attribute{
-						Description: "Deployments only: wait until this many pods of the new revision are available, or as many as the Deployment has replicas when that is fewer. The rollout carries on after the apply. Needs list permission on the namespace's ReplicaSets.",
+						Description: "Deployments only: wait until this many pods of the new revision are available, or as many as the Deployment has replicas when that is fewer. The rollout carries on after the apply. When the manifest leaves spec.replicas out, so something else such as an autoscaler owns them, the wait scales a Deployment at zero replicas to 1 through the scale subresource, again whenever it drops back to zero during the wait, so the new revision has a pod to prove it starts. Whatever owns the replicas takes over after the apply. A manifest that sets spec.replicas, even to 0, is never scaled. Needs list permission on the namespace's ReplicaSets, and get and update on the Deployment's scale subresource when the manifest leaves spec.replicas out.",
 						Optional:    true,
 					},
 				},
@@ -610,7 +610,9 @@ func (r *manifestResource) waitAfterApply(ctx context.Context, plan *manifestMod
 			return err
 		}
 		replicaSets := c.dynamic.Resource(replicaSetsResource).Namespace(u.GetNamespace())
-		err = waitAvailable(ctx, ri, replicaSets, u.GetName(), w.AvailableReplicas.ValueInt64(), timeout)
+		// Replicas the manifest sets are the caller's to keep, even at 0.
+		scaleFromZero := !setAt(plan.Manifest, "spec", "replicas")
+		err = waitAvailable(ctx, ri, replicaSets, u.GetName(), w.AvailableReplicas.ValueInt64(), scaleFromZero, timeout)
 	}
 	if err != nil {
 		return fmt.Errorf("waiting for %s: %w", identity(u), err)
@@ -766,13 +768,31 @@ func identityOf(m *manifestModel) (objectIdentity, bool) {
 // value reads as "", and known is false when the value or an object on its
 // path is unknown.
 func stringAt(v attr.Value, path ...string) (s string, known bool) {
+	v, known = valueAt(v, path...)
+	str, ok := v.(basetypes.StringValue)
+	if !known || !ok || str.IsNull() {
+		return "", known
+	}
+	return str.ValueString(), true
+}
+
+// setAt reports whether v holds a value at path that is known to be set. An
+// unknown one, which may turn out null, doesn't count.
+func setAt(v attr.Value, path ...string) bool {
+	v, known := valueAt(v, path...)
+	return known && v != nil && !v.IsNull()
+}
+
+// valueAt returns the value at path in v, nil when it is missing, and known
+// is false when the value or an object on its path is unknown.
+func valueAt(v attr.Value, path ...string) (_ attr.Value, known bool) {
 	for _, key := range path {
 		v = unwrapDynamic(v)
 		if v == nil || v.IsNull() {
-			return "", true
+			return nil, true
 		}
 		if v.IsUnknown() {
-			return "", false
+			return nil, false
 		}
 		switch o := v.(type) {
 		case basetypes.ObjectValue:
@@ -780,18 +800,14 @@ func stringAt(v attr.Value, path ...string) (s string, known bool) {
 		case basetypes.MapValue:
 			v = o.Elements()[key]
 		default:
-			return "", true
+			return nil, true
 		}
 	}
 	v = unwrapDynamic(v)
 	if v != nil && v.IsUnknown() {
-		return "", false
+		return nil, false
 	}
-	str, ok := v.(basetypes.StringValue)
-	if !ok || str.IsNull() {
-		return "", true
-	}
-	return str.ValueString(), true
+	return v, true
 }
 
 // unwrapDynamic returns the value a known dynamic value holds.
