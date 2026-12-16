@@ -32,11 +32,33 @@ const (
 
 var replicaSetsResource = k8sschema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "replicasets"}
 
+// untilDeadline makes a poll that fails once the wait's deadline has passed
+// unfinished instead, so the wait ends as a timeout and its error says what it
+// was waiting for. A request can fail past the deadline before the context
+// reports done: client-go's rate limiter refuses one it can't start in time.
+func untilDeadline(condition wait.ConditionWithContextFunc) wait.ConditionWithContextFunc {
+	return func(ctx context.Context) (bool, error) {
+		done, err := condition(ctx)
+		if err != nil && pastDeadline(ctx) {
+			return false, nil
+		}
+		return done, err
+	}
+}
+
+func pastDeadline(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		return true
+	}
+	deadline, ok := ctx.Deadline()
+	return ok && !time.Now().Before(deadline)
+}
+
 // waitReady polls the object until kstatus computes it Current, and fails
 // early when kstatus computes it Failed and that is final.
 func waitReady(ctx context.Context, ri dynamic.ResourceInterface, name string, timeout time.Duration) error {
 	var last *status.Result
-	err := wait.PollUntilContextTimeout(ctx, pollInterval, timeout, true, func(ctx context.Context) (bool, error) {
+	err := wait.PollUntilContextTimeout(ctx, pollInterval, timeout, true, untilDeadline(func(ctx context.Context) (bool, error) {
 		u, err := ri.Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
 			return false, err
@@ -54,7 +76,7 @@ func waitReady(ctx context.Context, ri dynamic.ResourceInterface, name string, t
 		default:
 			return false, nil
 		}
-	})
+	}))
 	if wait.Interrupted(err) && last != nil {
 		return fmt.Errorf("%w (last status %s: %s)", err, last.Status, last.Message)
 	}
@@ -68,7 +90,7 @@ func waitReady(ctx context.Context, ri dynamic.ResourceInterface, name string, t
 // whenever they are 0, which would otherwise count as done at once.
 func waitAvailable(ctx context.Context, deployments, replicaSets dynamic.ResourceInterface, name string, n int64, scaleFromZero bool, timeout time.Duration) error {
 	var progress string
-	err := wait.PollUntilContextTimeout(ctx, pollInterval, timeout, true, func(ctx context.Context) (bool, error) {
+	err := wait.PollUntilContextTimeout(ctx, pollInterval, timeout, true, untilDeadline(func(ctx context.Context) (bool, error) {
 		u, err := deployments.Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
 			return false, err
@@ -107,7 +129,7 @@ func waitAvailable(ctx context.Context, deployments, replicaSets dynamic.Resourc
 		var done bool
 		done, progress = newRevisionProgress(&d, listed, n)
 		return done, nil
-	})
+	}))
 	if wait.Interrupted(err) && progress != "" {
 		return fmt.Errorf("%w (%s)", err, progress)
 	}
@@ -200,7 +222,7 @@ func failedIsFinal(u *unstructured.Unstructured) bool {
 // still holding it when it times out.
 func waitGone(ctx context.Context, ri dynamic.ResourceInterface, name string, timeout time.Duration) error {
 	var finalizers []string
-	err := wait.PollUntilContextTimeout(ctx, pollInterval, timeout, true, func(ctx context.Context) (bool, error) {
+	err := wait.PollUntilContextTimeout(ctx, pollInterval, timeout, true, untilDeadline(func(ctx context.Context) (bool, error) {
 		u, err := ri.Get(ctx, name, metav1.GetOptions{})
 		if apierrors.IsNotFound(err) {
 			return true, nil
@@ -210,7 +232,7 @@ func waitGone(ctx context.Context, ri dynamic.ResourceInterface, name string, ti
 		}
 		finalizers = u.GetFinalizers()
 		return false, nil
-	})
+	}))
 	if err != nil && len(finalizers) > 0 {
 		return fmt.Errorf("%w (finalizers still set: %s)", err, strings.Join(finalizers, ", "))
 	}
